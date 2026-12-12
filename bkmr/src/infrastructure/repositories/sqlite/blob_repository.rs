@@ -41,20 +41,43 @@ pub(super) fn check_references(conn: &mut SqliteConnection, content: &str) -> Sq
     }
 }
 
-/// Delete every blob that no bookmark and no saved history state references. Called once at the end
-/// of each write transaction that removed a bookmark or a saved state, so undo keeps its images and
-/// a purge takes them along. Also removes blobs whose note was never written (a put whose add
-/// failed).
+/// How long a blob no row has referenced yet survives collection: the time between
+/// `bkmr blob put` and the add or edit that uses it. An SQLite datetime modifier.
+const UNUSED_GRACE: &str = "-1 day";
+
+/// Delete the blobs that no bookmark and no saved history state references any more. Called once
+/// at the end of each write transaction that removed a bookmark or a saved state, with the content
+/// of the removed rows, so undo keeps its images and a purge takes them along at once.
+///
+/// A blob the removed rows did not reference goes only after `UNUSED_GRACE`: one just stored with
+/// `bkmr blob put` is referenced by no row until its note is written, and an unrelated delete or
+/// history trim in between must not take it. This also removes, later, blobs whose note was never
+/// written (a put whose add failed).
 ///
 /// ponytail: scans the text of every bookmark and saved state per blob, O(blobs × rows); fine for
 /// thousands of rows. Upgrade path: a reference table maintained on write.
-pub(super) fn collect_unreferenced(conn: &mut SqliteConnection) -> QueryResult<usize> {
-    // instr, not LIKE: a reference is a plain substring, and the full sha cannot match another one
+pub(super) fn collect_unreferenced(
+    conn: &mut SqliteConnection,
+    removed_content: &[String],
+) -> QueryResult<usize> {
+    let mut released: Vec<String> = Vec::new();
+    for sha in removed_content.iter().flat_map(|text| blob_refs(text)) {
+        if !released.contains(&sha) {
+            released.push(sha);
+        }
+    }
+    let released = serde_json::to_string(&released).expect("a list of strings serializes");
+    // instr, not LIKE: a reference is a plain substring, and the full sha cannot match another one.
+    // created_at is CURRENT_TIMESTAMP text, in the same form datetime() returns.
     diesel::sql_query(
         "DELETE FROM blobs
          WHERE NOT EXISTS (SELECT 1 FROM bookmarks WHERE instr(URL, blobs.sha256) > 0)
-           AND NOT EXISTS (SELECT 1 FROM bookmark_history WHERE instr(URL, blobs.sha256) > 0)",
+           AND NOT EXISTS (SELECT 1 FROM bookmark_history WHERE instr(URL, blobs.sha256) > 0)
+           AND (sha256 IN (SELECT value FROM json_each(?1))
+                OR created_at <= datetime('now', ?2))",
     )
+    .bind::<diesel::sql_types::Text, _>(released)
+    .bind::<diesel::sql_types::Text, _>(UNUSED_GRACE)
     .execute(conn)
 }
 
