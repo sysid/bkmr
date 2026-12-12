@@ -41,6 +41,23 @@ pub(super) fn check_references(conn: &mut SqliteConnection, content: &str) -> Sq
     }
 }
 
+/// Delete every blob that no bookmark and no saved history state references. Called once at the end
+/// of each write transaction that removed a bookmark or a saved state, so undo keeps its images and
+/// a purge takes them along. Also removes blobs whose note was never written (a put whose add
+/// failed).
+///
+/// ponytail: scans the text of every bookmark and saved state per blob, O(blobs × rows); fine for
+/// thousands of rows. Upgrade path: a reference table maintained on write.
+pub(super) fn collect_unreferenced(conn: &mut SqliteConnection) -> QueryResult<usize> {
+    // instr, not LIKE: a reference is a plain substring, and the full sha cannot match another one
+    diesel::sql_query(
+        "DELETE FROM blobs
+         WHERE NOT EXISTS (SELECT 1 FROM bookmarks WHERE instr(URL, blobs.sha256) > 0)
+           AND NOT EXISTS (SELECT 1 FROM bookmark_history WHERE instr(URL, blobs.sha256) > 0)",
+    )
+    .execute(conn)
+}
+
 impl BlobRepository for SqliteBookmarkRepository {
     fn put(&self, data: &[u8], mime: &str) -> DomainResult<String> {
         let sha = sha256_hex(data);

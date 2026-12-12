@@ -19,7 +19,9 @@ use crate::domain::repositories::repository::BookmarkRepository;
 use crate::domain::search::RankedResult;
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
-use crate::infrastructure::repositories::sqlite::blob_repository::check_references;
+use crate::infrastructure::repositories::sqlite::blob_repository::{
+    check_references, collect_unreferenced,
+};
 use crate::infrastructure::repositories::sqlite::model::DbHistoryEntry;
 use crate::infrastructure::repositories::sqlite::model::{
     DbBookmark, DbBookmarkChanges, IdResult, NewBookmark, TagsFrequency,
@@ -151,9 +153,14 @@ impl SqliteBookmarkRepository {
 
         let removed = conn
             .immediate_transaction::<usize, diesel::result::Error, _>(|conn| {
-                candidates
-                    .iter()
-                    .try_fold(0, |sum, id| Ok(sum + self.trim_history(conn, *id)?))
+                let removed = candidates.iter().try_fold(0, |sum, id| {
+                    Ok::<_, diesel::result::Error>(sum + self.trim_history(conn, *id)?)
+                })?;
+                // Once for all bookmarks, and only if a saved state went
+                if removed > 0 {
+                    collect_unreferenced(conn)?;
+                }
+                Ok(removed)
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
         debug!(removed, "Trimmed history to the configured limits");
@@ -680,8 +687,12 @@ impl BookmarkRepository for SqliteBookmarkRepository {
             let result = diesel::update(dsl::bookmarks.filter(dsl::id.eq(id)))
                 .set(&changes)
                 .execute(conn)?;
-            if result > 0 && Self::newest_history_id(conn, id)? != newest_before {
-                self.trim_history(conn, id)?;
+            if result > 0
+                && Self::newest_history_id(conn, id)? != newest_before
+                && self.trim_history(conn, id)? > 0
+            {
+                // A saved state went, maybe the last one that showed an image
+                collect_unreferenced(conn)?;
             }
             Ok(result)
         })?;
@@ -741,6 +752,8 @@ impl BookmarkRepository for SqliteBookmarkRepository {
                 }
                 // The deleted state, now the newest saved one, decides the limit
                 self.trim_history(conn, id)?;
+                // Always: a bookmark went, and with it maybe the last reference to an image
+                collect_unreferenced(conn)?;
                 Ok(true)
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
@@ -764,6 +777,10 @@ impl BookmarkRepository for SqliteBookmarkRepository {
                     bookmark_history::table.filter(bookmark_history::bookmark_id.eq(id)),
                 )
                 .execute(conn)?;
+                if bookmarks + history > 0 {
+                    // Its images go too, unless another bookmark or saved state shows them
+                    collect_unreferenced(conn)?;
+                }
                 Ok(bookmarks + history)
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
@@ -3243,6 +3260,195 @@ mod tests {
 
         assert!(result?);
         assert!(repo.get_by_id(id)?.is_none());
+        Ok(())
+    }
+
+    // Collection of unreferenced blobs: one test per row of the lifecycle table in
+    // thoughts/designs/2026-12-12-image-blobs.md, plus orphans and the bytes in the file.
+
+    /// The marker makes the bytes findable in the database files
+    const COLLECT_IMAGE: &[u8] = b"RIFF\x24\0\0\0WEBPVP8L blobmarkerqzxjvkwpqh";
+    const COLLECT_MARKER: &str = "blobmarkerqzxjvkwpqh";
+
+    fn collect_repo(
+        dir: &tempfile::TempDir,
+        markdown_keep: u32,
+    ) -> Result<SqliteBookmarkRepository, DomainError> {
+        let db_path = dir.path().join("bkmr.db");
+        Ok(
+            SqliteBookmarkRepository::from_url(db_path.to_str().unwrap())?.with_history_retention(
+                HistoryRetention {
+                    markdown: markdown_keep,
+                    ..HistoryRetention::default()
+                },
+            ),
+        )
+    }
+
+    fn image_note(
+        repo: &SqliteBookmarkRepository,
+        sha: &str,
+        title: &str,
+    ) -> Result<Bookmark, DomainError> {
+        // The title in the content too: two notes cannot have the same content (URL is unique)
+        let content = format!("{title}\n![s](bkmr-blob:{sha})");
+        let mut note = create_test_bookmark(title, &content, vec!["_md_"])?;
+        repo.add(&mut note)?;
+        Ok(note)
+    }
+
+    fn is_stored(repo: &SqliteBookmarkRepository, sha: &str) -> bool {
+        use crate::domain::repositories::blob_repository::BlobRepository;
+        repo.get(sha).unwrap().is_some()
+    }
+
+    fn put_image(repo: &SqliteBookmarkRepository) -> String {
+        use crate::domain::repositories::blob_repository::BlobRepository;
+        repo.put(COLLECT_IMAGE, "image/webp").unwrap()
+    }
+
+    #[test]
+    fn given_deleted_note_with_saved_state_when_collecting_then_keeps_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+
+        repo.delete(note.id.unwrap())?;
+
+        assert!(is_stored(&repo, &sha), "the delete can still be undone");
+        Ok(())
+    }
+
+    #[test]
+    fn given_no_saved_states_when_note_deleted_then_collects_its_blob() -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 0)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+
+        repo.delete(note.id.unwrap())?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_edit_removing_image_with_saved_state_when_collecting_then_keeps_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+
+        assert!(is_stored(&repo, &sha), "the edit can still be undone");
+        Ok(())
+    }
+
+    #[test]
+    fn given_no_saved_states_when_edit_removes_image_then_collects_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 0)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_history_trimmed_past_last_reference_when_updating_then_collects_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 1)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+        assert!(
+            is_stored(&repo, &sha),
+            "the one saved state still has the image"
+        );
+
+        note.url = "still no image".to_string();
+        repo.update(&note)?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_lowered_retention_when_trimming_all_history_then_collects_the_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+        repo.delete(note.id.unwrap())?;
+        assert!(is_stored(&repo, &sha));
+        drop(repo);
+
+        let lowered = collect_repo(&dir, 0)?;
+        lowered.trim_all_history()?;
+
+        assert!(!is_stored(&lowered, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_blob_shared_by_two_notes_when_one_is_purged_then_keeps_it() -> Result<(), DomainError>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let first = image_note(&repo, &sha, "first")?;
+        image_note(&repo, &sha, "second")?;
+
+        repo.purge(first.id.unwrap())?;
+
+        assert!(is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_blob_no_note_references_when_another_bookmark_is_deleted_then_collects_it(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        // A put whose add failed or never happened
+        let sha = put_image(&repo);
+        let mut other = create_test_bookmark("other", "https://example.com", vec!["plain"])?;
+        repo.add(&mut other)?;
+
+        repo.delete(other.id.unwrap())?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_purged_note_when_scrubbed_then_its_image_bytes_are_gone_from_the_database_files(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let db_path = dir.path().join("bkmr.db");
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+        assert!(database_files_contain(&db_path, COLLECT_MARKER));
+
+        repo.purge(note.id.unwrap())?;
+        repo.scrub()?;
+
+        assert!(!is_stored(&repo, &sha));
+        assert!(!database_files_contain(&db_path, COLLECT_MARKER));
         Ok(())
     }
 }
