@@ -48,6 +48,10 @@ pub enum DomainError {
     #[error("Deserialization error: {0}")]
     DeserializationError(String),
 
+    /// Content references images that are not stored, by sha
+    #[error("Content references images that are not stored: {}", .0.join(", "))]
+    MissingBlobs(Vec<String>),
+
     #[error("{0}")]
     Other(String),
 }

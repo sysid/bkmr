@@ -2,14 +2,44 @@
 //! The `blobs` table. The same struct as the bookmark repository, so that reference checks and
 //! collection can run inside the transactions that write bookmarks and history.
 
-use crate::domain::blob::{sha256_hex, Blob};
+use crate::domain::blob::{blob_refs, sha256_hex, Blob};
 use crate::domain::error::DomainResult;
 use crate::domain::repositories::blob_repository::BlobRepository;
-use crate::infrastructure::repositories::sqlite::error::SqliteRepositoryError;
+use crate::infrastructure::repositories::sqlite::error::{SqliteRepositoryError, SqliteResult};
 use crate::infrastructure::repositories::sqlite::repository::SqliteBookmarkRepository;
 use crate::infrastructure::repositories::sqlite::schema::blobs;
 use diesel::prelude::*;
+use diesel::SqliteConnection;
 use std::collections::HashSet;
+
+/// The shas among `shas` that are not stored, in the given order
+fn missing_in(conn: &mut SqliteConnection, shas: &[String]) -> QueryResult<Vec<String>> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stored: HashSet<String> = blobs::table
+        .filter(blobs::sha256.eq_any(shas))
+        .select(blobs::sha256)
+        .load(conn)?
+        .into_iter()
+        .collect();
+    Ok(shas
+        .iter()
+        .filter(|sha| !stored.contains(*sha))
+        .cloned()
+        .collect())
+}
+
+/// Fail when `content` references a blob that is not stored. Called inside the transaction that
+/// writes the content, so a collection cannot remove a blob between this check and the write.
+pub(super) fn check_references(conn: &mut SqliteConnection, content: &str) -> SqliteResult<()> {
+    let missing = missing_in(conn, &blob_refs(content))?;
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(SqliteRepositoryError::MissingBlobs(missing))
+    }
+}
 
 impl BlobRepository for SqliteBookmarkRepository {
     fn put(&self, data: &[u8], mime: &str) -> DomainResult<String> {
@@ -45,30 +75,21 @@ impl BlobRepository for SqliteBookmarkRepository {
     }
 
     fn missing(&self, shas: &[String]) -> DomainResult<Vec<String>> {
-        if shas.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut conn = self.get_connection()?;
-        let stored: HashSet<String> = blobs::table
-            .filter(blobs::sha256.eq_any(shas))
-            .select(blobs::sha256)
-            .load(&mut conn)
-            .map_err(SqliteRepositoryError::DatabaseError)?
-            .into_iter()
-            .collect();
-        Ok(shas
-            .iter()
-            .filter(|sha| !stored.contains(*sha))
-            .cloned()
-            .collect())
+        Ok(missing_in(&mut conn, shas).map_err(SqliteRepositoryError::DatabaseError)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::bookmark::Bookmark;
+    use crate::domain::error::DomainError;
+    use crate::domain::repositories::repository::BookmarkRepository;
+    use crate::domain::tag::Tag;
     use crate::util::testing::setup_test_db;
     use diesel::sql_types::{Integer, Text};
+    use std::collections::HashSet;
 
     const WEBP: &[u8] = b"RIFF\x24\0\0\0WEBPVP8L test image";
 
@@ -172,6 +193,103 @@ mod tests {
 
         assert_eq!(missing, vec![unknown_b, unknown_a]);
         assert!(repo.missing(&[])?.is_empty());
+        Ok(())
+    }
+
+    fn note(content: &str) -> Bookmark {
+        let tags: HashSet<Tag> = [Tag::new("_md_").unwrap()].into_iter().collect();
+        Bookmark::new(content, "image note", "", tags).unwrap()
+    }
+
+    fn count_bookmarks(repo: &SqliteBookmarkRepository) -> i32 {
+        let mut conn = repo.get_connection().unwrap();
+        diesel::sql_query("SELECT count(*) AS n FROM bookmarks")
+            .get_result::<Count>(&mut conn)
+            .unwrap()
+            .n
+    }
+
+    fn assert_names_only(err: DomainError, missing: &str, stored: &str) {
+        assert!(
+            matches!(err, DomainError::MissingBlobs(ref shas) if shas == &vec![missing.to_string()]),
+            "expected MissingBlobs([{missing}]), got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains(stored),
+            "names only the missing sha: {err}"
+        );
+        assert!(
+            err.to_string().contains(missing),
+            "names the missing sha: {err}"
+        );
+    }
+
+    #[test]
+    fn given_content_with_unknown_reference_when_add_then_fails_naming_it_and_writes_nothing() {
+        let repo = setup_test_db();
+        let stored = repo.put(WEBP, "image/webp").unwrap();
+        let unknown = sha256_hex(b"never stored");
+        let before = count_bookmarks(&repo);
+        let mut bookmark = note(&format!(
+            "![a](bkmr-blob:{stored})\n![b](bkmr-blob:{unknown})"
+        ));
+
+        let err = repo.add(&mut bookmark).unwrap_err();
+
+        assert_names_only(err, &unknown, &stored);
+        assert_eq!(count_bookmarks(&repo), before);
+        assert_eq!(bookmark.id, None);
+    }
+
+    #[test]
+    fn given_content_with_known_references_when_add_then_stores_it() -> DomainResult<()> {
+        let repo = setup_test_db();
+        let stored = repo.put(WEBP, "image/webp")?;
+        let mut bookmark = note(&format!("![a](bkmr-blob:{stored})"));
+
+        repo.add(&mut bookmark)?;
+
+        assert!(bookmark.id.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn given_new_content_with_unknown_reference_when_update_then_fails_and_keeps_old_content(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let stored = repo.put(WEBP, "image/webp")?;
+        let unknown = sha256_hex(b"never stored");
+        let old_content = format!("![a](bkmr-blob:{stored})");
+        let mut bookmark = note(&old_content);
+        repo.add(&mut bookmark)?;
+
+        bookmark.url = format!("{old_content}\n![b](bkmr-blob:{unknown})");
+        let err = repo.update(&bookmark).unwrap_err();
+
+        assert_names_only(err, &unknown, &stored);
+        let kept = repo.get_by_id(bookmark.id.unwrap())?.unwrap();
+        assert_eq!(kept.url, old_content);
+        Ok(())
+    }
+
+    #[test]
+    fn given_deleted_note_with_unknown_reference_when_reinsert_then_fails_and_stays_deleted(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let mut bookmark = note("plain text first");
+        repo.add(&mut bookmark)?;
+        let id = bookmark.id.unwrap();
+        repo.delete(id)?;
+        let unknown = sha256_hex(b"never stored");
+        bookmark.url = format!("![b](bkmr-blob:{unknown})");
+
+        let err = repo.reinsert(&bookmark).unwrap_err();
+
+        assert!(
+            matches!(err, DomainError::MissingBlobs(ref shas) if shas == &vec![unknown.clone()]),
+            "got {err:?}"
+        );
+        assert!(repo.get_by_id(id)?.is_none());
         Ok(())
     }
 }

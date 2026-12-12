@@ -19,6 +19,7 @@ use crate::domain::repositories::repository::BookmarkRepository;
 use crate::domain::search::RankedResult;
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
+use crate::infrastructure::repositories::sqlite::blob_repository::check_references;
 use crate::infrastructure::repositories::sqlite::model::DbHistoryEntry;
 use crate::infrastructure::repositories::sqlite::model::{
     DbBookmark, DbBookmarkChanges, IdResult, NewBookmark, TagsFrequency,
@@ -614,7 +615,8 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         // Immediate, not deferred: preparing the insert connects the FTS5 vtab behind its trigger,
         // which leaves a read transaction open. SQLite fails the later upgrade to a write at once
         // with SQLITE_BUSY, without calling the busy handler, so busy_timeout would not apply.
-        conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
+        conn.immediate_transaction::<_, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
             let db_bookmark = Self::to_new_bookmark(bookmark);
             debug!("Inserting bookmark: {}", db_bookmark);
 
@@ -624,7 +626,7 @@ impl BookmarkRepository for SqliteBookmarkRepository {
                 .execute(conn)?;
 
             if result == 0 {
-                return Err(diesel::result::Error::NotFound);
+                return Err(diesel::result::Error::NotFound.into());
             }
 
             // Get the inserted ID
@@ -635,8 +637,7 @@ impl BookmarkRepository for SqliteBookmarkRepository {
             bookmark.set_id(id);
 
             Ok(())
-        })
-        .map_err(SqliteRepositoryError::DatabaseError)?;
+        })?;
 
         Ok(())
     }
@@ -657,34 +658,33 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         // One transaction, so that the state the trigger saves and the trim commit together.
         // Immediate for the same reason as in add: a deferred transaction that reads first cannot
         // wait for another writer and fails with "database is locked".
-        let result = conn
-            .immediate_transaction::<usize, diesel::result::Error, _>(|conn| {
-                // Keep tags stored in another form ('' or unsorted, from an older bkmr or another
-                // tool) when they are the same tags: rewriting them would read as a change to the
-                // history trigger.
-                let stored_tags = dsl::bookmarks
-                    .filter(dsl::id.eq(id))
-                    .select(dsl::tags)
-                    .first::<String>(conn)
-                    .optional()?;
-                if let Some(stored) = stored_tags {
-                    if Tag::parse_tags(&stored).is_ok_and(|tags| tags == bookmark.tags) {
-                        changes.tags = stored;
-                    }
+        let result = conn.immediate_transaction::<usize, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
+            // Keep tags stored in another form ('' or unsorted, from an older bkmr or another
+            // tool) when they are the same tags: rewriting them would read as a change to the
+            // history trigger.
+            let stored_tags = dsl::bookmarks
+                .filter(dsl::id.eq(id))
+                .select(dsl::tags)
+                .first::<String>(conn)
+                .optional()?;
+            if let Some(stored) = stored_tags {
+                if Tag::parse_tags(&stored).is_ok_and(|tags| tags == bookmark.tags) {
+                    changes.tags = stored;
                 }
+            }
 
-                // The trigger saves a state only when something it tracks changed; trim only then.
-                // A save of an unchanged bookmark (mtime, hash, embedding, verify) stays cheap.
-                let newest_before = Self::newest_history_id(conn, id)?;
-                let result = diesel::update(dsl::bookmarks.filter(dsl::id.eq(id)))
-                    .set(&changes)
-                    .execute(conn)?;
-                if result > 0 && Self::newest_history_id(conn, id)? != newest_before {
-                    self.trim_history(conn, id)?;
-                }
-                Ok(result)
-            })
-            .map_err(SqliteRepositoryError::DatabaseError)?;
+            // The trigger saves a state only when something it tracks changed; trim only then.
+            // A save of an unchanged bookmark (mtime, hash, embedding, verify) stays cheap.
+            let newest_before = Self::newest_history_id(conn, id)?;
+            let result = diesel::update(dsl::bookmarks.filter(dsl::id.eq(id)))
+                .set(&changes)
+                .execute(conn)?;
+            if result > 0 && Self::newest_history_id(conn, id)? != newest_before {
+                self.trim_history(conn, id)?;
+            }
+            Ok(result)
+        })?;
 
         if result == 0 {
             return Err(SqliteRepositoryError::BookmarkNotFound(id).into());
@@ -811,12 +811,12 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         let mut conn = self.get_connection()?;
 
         // Immediate for the same reason as in add: the insert trigger connects the FTS5 vtab
-        conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
-            diesel::insert_into(dsl::bookmarks)
+        conn.immediate_transaction::<_, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
+            Ok(diesel::insert_into(dsl::bookmarks)
                 .values((dsl::id.eq(id), Self::to_new_bookmark(bookmark)))
-                .execute(conn)
-        })
-        .map_err(SqliteRepositoryError::DatabaseError)?;
+                .execute(conn)?)
+        })?;
 
         Ok(())
     }

@@ -2321,6 +2321,37 @@ mod tests {
     }
 
     #[test]
+    fn given_json_entry_with_unknown_blob_reference_when_loading_then_fails_naming_the_sha() {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_policy(policy_with_snippets_off());
+        let unknown = crate::domain::blob::sha256_hex(b"never stored");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("with-image.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[{{"url":"![s](bkmr-blob:{unknown})","title":"I","description":"","tags":["_md_"]}}]"#
+            ),
+        )
+        .unwrap();
+
+        // Act
+        let err = service
+            .load_json_bookmarks(path.to_str().unwrap(), false, Some(false))
+            .unwrap_err();
+
+        // Assert
+        assert!(err.to_string().contains(&unknown), "names the sha: {err}");
+        let all = service.get_all_bookmarks(None, None).unwrap();
+        assert!(
+            all.iter().all(|b| !b.url.contains(&unknown)),
+            "nothing written"
+        );
+    }
+
+    #[test]
     fn given_policy_when_loading_json_then_applies_it_per_bookmark() {
         // Arrange: a file mixing an "off" and an "always" type
         let _env = init_test_env();

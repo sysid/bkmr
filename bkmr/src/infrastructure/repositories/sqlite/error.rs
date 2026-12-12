@@ -32,6 +32,10 @@ pub enum SqliteRepositoryError {
 
     #[error("{0}")]
     OperationFailed(String),
+
+    /// Content references images that are not stored, by sha
+    #[error("Content references images that are not stored: {}", .0.join(", "))]
+    MissingBlobs(Vec<String>),
 }
 
 pub type SqliteResult<T> = Result<T, SqliteRepositoryError>;
@@ -90,6 +94,7 @@ impl From<SqliteRepositoryError> for RepositoryError {
                 RepositoryError::Other(format!("Migration error: {}", e))
             }
             SqliteRepositoryError::OperationFailed(e) => RepositoryError::Other(e),
+            err @ SqliteRepositoryError::MissingBlobs(_) => RepositoryError::Other(err.to_string()),
         }
     }
 }
@@ -97,7 +102,11 @@ impl From<SqliteRepositoryError> for RepositoryError {
 // Simplified conversion from SqliteRepositoryError to DomainError
 impl From<SqliteRepositoryError> for DomainError {
     fn from(err: SqliteRepositoryError) -> Self {
-        DomainError::RepositoryError(err.into())
+        match err {
+            // Its own variant: callers name the missing images or explain where they went
+            SqliteRepositoryError::MissingBlobs(shas) => DomainError::MissingBlobs(shas),
+            err => DomainError::RepositoryError(err.into()),
+        }
     }
 }
 
