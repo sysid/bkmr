@@ -36,7 +36,7 @@ pub trait VectorRepository: std::fmt::Debug + Send + Sync {
     fn get_embedded_ids(&self) -> DomainResult<std::collections::HashSet<i32>>;
 
     /// Find nearest neighbors, constrained to a set of allowed IDs.
-    /// Over-fetches internally and post-filters to ensure enough results within the ID set.
+    /// Only allowed IDs participate in selection of the nearest results.
     /// If `filter_ids` is None, behaves identically to `search_nearest`.
     fn search_nearest_filtered(
         &self,
