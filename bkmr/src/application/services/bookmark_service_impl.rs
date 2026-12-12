@@ -6,11 +6,14 @@ use crate::application::error::{ApplicationError, ApplicationResult};
 use crate::application::services::bookmark_service::{
     BackupRestoreItem, BackupRestoreState, BookmarkService, ImportReport, RestorePreview,
 };
+use crate::domain::blob::blob_refs;
 use crate::domain::bookmark::{Bookmark, BookmarkBuilder};
 use crate::domain::embedding::Embedder;
 use crate::domain::embedding_policy::EmbeddingPolicy;
+use crate::domain::error::DomainError;
 use crate::domain::error_context::ApplicationErrorContext;
 use crate::domain::history::HistoryEntry;
+use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::domain::repositories::import_repository::{
     BackupEntry, FileImportData, ImportRepository,
 };
@@ -42,7 +45,7 @@ fn changed_fields(current: &Bookmark, restored: &Bookmark) -> Vec<&'static str> 
 }
 
 #[derive(Debug)]
-pub struct BookmarkServiceImpl<R: BookmarkRepository> {
+pub struct BookmarkServiceImpl<R: BookmarkRepository + BlobRepository> {
     repository: Arc<R>,
     embedder: Arc<dyn Embedder>,
     vector_repository: Arc<dyn VectorRepository>,
@@ -52,7 +55,7 @@ pub struct BookmarkServiceImpl<R: BookmarkRepository> {
     base_paths: HashMap<String, String>,
 }
 
-impl<R: BookmarkRepository> BookmarkServiceImpl<R> {
+impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
     pub fn new(
         repository: Arc<R>,
         embedder: Arc<dyn Embedder>,
@@ -111,7 +114,7 @@ impl<R: BookmarkRepository> BookmarkServiceImpl<R> {
     }
 }
 
-impl<R: BookmarkRepository> BookmarkServiceImpl<R> {
+impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
     /// A deleted bookmark built again from its history entry, under its old ID. Creation time
     /// and access count start anew: history does not keep them. Never one imported from a file:
     /// `preview_restore` refuses those, so the file columns stay empty.
@@ -230,7 +233,7 @@ impl<R: BookmarkRepository> BookmarkServiceImpl<R> {
     }
 }
 
-impl<R: BookmarkRepository> BookmarkService for BookmarkServiceImpl<R> {
+impl<R: BookmarkRepository + BlobRepository> BookmarkService for BookmarkServiceImpl<R> {
     #[instrument(skip(self, tags), level = "debug",
                fields(url = %url, title = %title.unwrap_or("None"), fetch_metadata = %fetch_metadata))]
     fn add_bookmark(
@@ -1013,9 +1016,21 @@ impl<R: BookmarkRepository> BookmarkService for BookmarkServiceImpl<R> {
         let mut report = ImportReport::default();
 
         // Process each file import
-        // An unknown type fails the import before anything is written
+        // An unknown type, or an image this database does not store (FR-006), fails the import
+        // before anything is written, and fails a dry run the same way. The check inside each
+        // write stays the safety net against a collection running in between.
+        let mut referenced: Vec<String> = Vec::new();
         for file_data in &file_imports {
             Self::file_type(file_data)?;
+            for sha in blob_refs(&file_data.content) {
+                if !referenced.contains(&sha) {
+                    referenced.push(sha);
+                }
+            }
+        }
+        let missing = self.repository.missing(&referenced)?;
+        if !missing.is_empty() {
+            return Err(DomainError::MissingBlobs(missing).into());
         }
 
         for file_data in &file_imports {
@@ -1095,7 +1110,7 @@ impl<R: BookmarkRepository> BookmarkService for BookmarkServiceImpl<R> {
     }
 }
 
-impl<R: BookmarkRepository> BookmarkServiceImpl<R> {
+impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
     /// Find bookmark by name (for duplicate detection)
     fn find_bookmark_by_name(&self, name: &str) -> ApplicationResult<Option<Bookmark>> {
         // Search for bookmarks with matching title (name is stored as title)
@@ -2739,6 +2754,96 @@ mod tests {
     }
 
     #[test]
+    fn given_one_file_referencing_unknown_blob_when_import_then_fails_naming_the_sha_and_writes_nothing(
+    ) {
+        // Arrange: two good notes around one whose image is not in this database, e.g. a notes
+        // directory synced from another machine
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        let unknown = crate::domain::blob::sha256_hex(b"stored on another machine only");
+        std::fs::write(
+            base_path.join("a.md"),
+            "---\nname: blob-import-a\ntype: _md_\n---\nplain note a\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base_path.join("b.md"),
+            format!("---\nname: blob-import-b\ntype: _md_\n---\n![shot](bkmr-blob:{unknown})\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            base_path.join("c.md"),
+            "---\nname: blob-import-c\ntype: _md_\n---\nplain note c\n",
+        )
+        .unwrap();
+        let (service, repository) = file_service(&base_path);
+
+        // Act: files named one by one, so a.md is processed before b.md (a directory walk has no
+        // fixed order)
+        let err = service
+            .import_files(
+                &["a.md".to_string(), "b.md".to_string(), "c.md".to_string()],
+                false,
+                false,
+                false,
+                false,
+                Some("BKMR_FILES"),
+                Some(false),
+            )
+            .expect_err("an unknown blob must fail");
+
+        // Assert: the variant names the sha, and no file is half-imported
+        assert!(
+            matches!(err, ApplicationError::Domain(DomainError::MissingBlobs(ref shas)) if shas == &vec![unknown.clone()]),
+            "expected Domain(MissingBlobs([{unknown}])), got {err:?}"
+        );
+        assert!(
+            repository
+                .get_all()
+                .unwrap()
+                .iter()
+                .all(|b| !b.title.starts_with("blob-import-")),
+            "nothing written"
+        );
+    }
+
+    #[test]
+    fn given_one_file_referencing_unknown_blob_when_import_dry_run_then_fails_like_the_real_run() {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().canonicalize().unwrap();
+        let unknown = crate::domain::blob::sha256_hex(b"stored on another machine, dry run");
+        std::fs::write(
+            base_path.join("note.md"),
+            format!("---\nname: blob-dry-run\ntype: _md_\n---\n![shot](bkmr-blob:{unknown})\n"),
+        )
+        .unwrap();
+        let (service, _repository) = file_service(&base_path);
+
+        // Act: dry run
+        let result = service.import_files(
+            &[".".to_string()],
+            false,
+            false,
+            true,
+            false,
+            Some("BKMR_FILES"),
+            Some(false),
+        );
+
+        // Assert: a dry run must not report as added what the real run rejects
+        let err = result.expect_err("dry run must fail like the real run");
+        assert!(
+            matches!(err, ApplicationError::Domain(DomainError::MissingBlobs(ref shas)) if shas == &vec![unknown.clone()]),
+            "expected Domain(MissingBlobs([{unknown}])), got {err:?}"
+        );
+    }
+
+    #[test]
     fn given_unknown_frontmatter_type_when_sync_from_file_then_fails_and_keeps_bookmark() {
         // Arrange
         let _env = init_test_env();
@@ -3277,6 +3382,69 @@ mod tests {
         assert_eq!(retrieved.title, "Updated Title");
         assert_eq!(retrieved.description, "Updated Description");
         assert_eq!(retrieved.url, "https://updated-url.example.com");
+    }
+
+    #[test]
+    fn given_note_referencing_unknown_blob_when_adding_then_fails_with_missing_blobs() {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let service = create_test_service();
+        let unknown = crate::domain::blob::sha256_hex(b"never stored, add");
+
+        // Act
+        let err = service
+            .add_bookmark(
+                &format!("![s](bkmr-blob:{unknown})"),
+                Some("Note with lost image"),
+                None,
+                None,
+                false,
+                Some(false),
+                None,
+            )
+            .unwrap_err();
+
+        // Assert: the variant survives the service's context, so the CLI can explain it
+        assert!(
+            matches!(err, ApplicationError::Domain(DomainError::MissingBlobs(ref shas)) if shas == &vec![unknown.clone()]),
+            "expected Domain(MissingBlobs([{unknown}])), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn given_edit_referencing_unknown_blob_when_updating_then_fails_with_missing_blobs() {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let service = create_test_service();
+        let id = service
+            .add_bookmark(
+                "https://before-image-edit.example.com",
+                Some("Before Image Edit"),
+                None,
+                None,
+                false,
+                Some(false),
+                None,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let unknown = crate::domain::blob::sha256_hex(b"never stored, update");
+
+        // Act
+        let mut bookmark = service.get_bookmark(id).unwrap().unwrap();
+        bookmark.url = format!("![s](bkmr-blob:{unknown})");
+        let err = service.update_bookmark(bookmark, false).unwrap_err();
+
+        // Assert: the variant survives the service's context, so the CLI can explain it
+        assert!(
+            matches!(err, ApplicationError::Domain(DomainError::MissingBlobs(ref shas)) if shas == &vec![unknown.clone()]),
+            "expected Domain(MissingBlobs([{unknown}])), got {err:?}"
+        );
+        let unchanged = service.get_bookmark(id).unwrap().unwrap();
+        assert_eq!(unchanged.url, "https://before-image-edit.example.com");
     }
 
     // #[test]
