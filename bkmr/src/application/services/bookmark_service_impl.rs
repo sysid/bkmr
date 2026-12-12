@@ -15,7 +15,7 @@ use crate::domain::error_context::ApplicationErrorContext;
 use crate::domain::history::HistoryEntry;
 use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::domain::repositories::import_repository::{
-    BackupEntry, FileImportData, ImportRepository,
+    BackupEntry, BookmarkImportData, FileImportData, ImportRepository,
 };
 use crate::domain::repositories::query::{BookmarkQuery, SortDirection};
 use crate::domain::repositories::repository::BookmarkRepository;
@@ -208,8 +208,9 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
 
     /// The images a restorable entry needs that are not stored must come intact from the backup.
     /// Returns the state with the images to store before writing, or `MissingBlobs` naming the
-    /// ones that are damaged in the backup or not in it at all. Images that are still stored are
-    /// used as they are, whatever the backup carries for them.
+    /// ones that are damaged in the backup or not in it at all. An image that is still stored needs
+    /// no copy in the backup, but an intact copy is stored again all the same: an earlier entry of
+    /// the same restore, or another bkmr, can collect the stored one before this entry is written.
     fn plan_backup_images(
         &self,
         entry: &BackupEntry,
@@ -221,15 +222,17 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
         ) {
             return Ok((state, Vec::new()));
         }
+        let refs = blob_refs(&entry.url);
         let not_stored = self
             .repository
-            .missing(&blob_refs(&entry.url))
+            .missing(&refs)
             .app_context("checking the images a backup entry references")?;
 
         let (mut carried, mut damaged, mut absent) = (Vec::new(), Vec::new(), Vec::new());
-        for sha in not_stored {
+        for sha in refs {
             match entry.blobs.iter().find(|blob| blob.sha256 == sha) {
                 Some(blob) if blob.verified_mime().is_some() => carried.push(blob.clone()),
+                _ if !not_stored.contains(&sha) => {} // stored, used as it is
                 Some(_) => damaged.push(sha),
                 None => absent.push(sha),
             }
@@ -254,6 +257,40 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
             ));
         }
         Ok((state, carried))
+    }
+
+    /// The images to store before a load-json writes `imports`: every intact copy the file carries
+    /// for an image its entries reference, stored or not, for the same reason as in
+    /// `plan_backup_images`. Fails with `MissingBlobs` naming the images that are neither stored
+    /// nor carried intact.
+    fn plan_import_images(&self, imports: &[BookmarkImportData]) -> ApplicationResult<Vec<Blob>> {
+        let mut refs: Vec<String> = Vec::new();
+        for sha in imports.iter().flat_map(|import| blob_refs(&import.url)) {
+            if !refs.contains(&sha) {
+                refs.push(sha);
+            }
+        }
+        let not_stored = self
+            .repository
+            .missing(&refs)
+            .app_context("checking the images a JSON file references")?;
+
+        let (mut carried, mut missing) = (Vec::new(), Vec::new());
+        for sha in refs {
+            let intact = imports
+                .iter()
+                .flat_map(|import| &import.blobs)
+                .find(|blob| blob.sha256 == sha && blob.verified_mime().is_some());
+            match intact {
+                Some(blob) => carried.push(blob.clone()),
+                None if not_stored.contains(&sha) => missing.push(sha),
+                None => {} // stored, used as it is
+            }
+        }
+        if !missing.is_empty() {
+            return Err(DomainError::MissingBlobs(missing).into());
+        }
+        Ok(carried)
     }
 
     /// Write a deleted bookmark again under its old ID. Embeds before writing, so that a failed
@@ -913,8 +950,21 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkService for BookmarkService
             .import_json_bookmarks(path)
             .map_err(|e| ApplicationError::Other(format!("Failed to import data: {}", e)))?;
 
+        // An image this database does not store and the file does not carry intact fails the
+        // load before anything is written, and fails a dry run the same way (FR-006). The check
+        // inside each write stays the safety net against a collection running in between.
+        let carried = self.plan_import_images(&imports)?;
         if dry_run {
             return Ok(imports.len());
+        }
+        // No size limit, as in a restore: a lowered limit must not make an old export unloadable
+        for blob in &carried {
+            let mime = blob
+                .verified_mime()
+                .expect("plan_import_images keeps verified ones");
+            self.repository
+                .put(&blob.data, mime)
+                .with_app_context(|| format!("storing image {}", blob.sha256))?;
         }
 
         let mut processed_count = 0;
@@ -1809,6 +1859,35 @@ mod tests {
     }
 
     #[test]
+    fn given_carried_image_collected_between_planning_and_applying_when_restoring_then_the_backup_copy_is_stored(
+    ) {
+        // Arrange: the deleted note's saved state keeps the image stored while the plan is made
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let image = b"\x89PNG\r\n\x1a\n collected after planning".to_vec();
+        let (note, blob) = add_image_note(&service, &image, "Late Collected Note");
+        let id = note.id.unwrap();
+        let backup =
+            write_backup_carrying(std::slice::from_ref(&note), std::slice::from_ref(&blob));
+        service.delete_bookmark(id).unwrap();
+        let plan = service
+            .plan_backup_restore(backup.path().to_str().unwrap())
+            .unwrap();
+        // An earlier entry of the same restore, or another bkmr, removes the last reference
+        service.purge_bookmark(id).unwrap();
+        assert!(service.repository.get(&blob.sha256).unwrap().is_none());
+
+        // Act
+        service.apply_backup_restore(plan_item(&plan, id)).unwrap();
+
+        // Assert
+        assert_eq!(service.get_bookmark(id).unwrap().unwrap().url, note.url);
+        let stored = service.repository.get(&blob.sha256).unwrap().unwrap();
+        assert_eq!(stored.data, image);
+    }
+
+    #[test]
     fn given_backup_with_altered_image_bytes_when_planning_then_that_entry_is_missing_damaged_images_and_the_other_restores(
     ) {
         // Arrange
@@ -2616,6 +2695,129 @@ mod tests {
         assert!(
             all.iter().all(|b| !b.url.contains(&unknown)),
             "nothing written"
+        );
+    }
+
+    /// A load-json file whose first entry is plain and whose second references `unknown`
+    fn write_json_with_unknown_image_second(dir: &tempfile::TempDir, unknown: &str) -> String {
+        let path = dir.path().join("second-has-image.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[{{"url":"plain first entry","title":"P","description":"","tags":["_md_"]}},
+                    {{"url":"![s](bkmr-blob:{unknown})","title":"I","description":"","tags":["_md_"]}}]"#
+            ),
+        )
+        .unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn given_second_json_entry_with_unknown_blob_reference_when_loading_then_fails_before_writing_the_first(
+    ) {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_policy(policy_with_snippets_off());
+        let unknown = crate::domain::blob::sha256_hex(b"never stored either");
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_json_with_unknown_image_second(&dir, &unknown);
+
+        // Act
+        let err = service
+            .load_json_bookmarks(&path, false, Some(false))
+            .unwrap_err();
+
+        // Assert
+        assert!(err.to_string().contains(&unknown), "names the sha: {err}");
+        let all = service.get_all_bookmarks(None, None).unwrap();
+        assert!(
+            all.iter().all(|b| b.url != "plain first entry"),
+            "nothing written, not even the entry before"
+        );
+    }
+
+    #[test]
+    fn given_json_entry_with_unknown_blob_reference_when_loading_as_dry_run_then_fails_like_the_real_run(
+    ) {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_policy(policy_with_snippets_off());
+        let unknown = crate::domain::blob::sha256_hex(b"never stored for dry run");
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_json_with_unknown_image_second(&dir, &unknown);
+
+        // Act
+        let err = service
+            .load_json_bookmarks(&path, true, Some(false))
+            .unwrap_err();
+
+        // Assert
+        assert!(err.to_string().contains(&unknown), "names the sha: {err}");
+    }
+
+    #[test]
+    fn given_export_carrying_the_image_when_loading_into_a_database_without_it_then_stores_note_and_image(
+    ) {
+        // Arrange: `search --json --blobs` on one machine, load-json on another
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let image = b"\x89PNG\r\n\x1a\n carried by the export".to_vec();
+        let (note, blob) = add_image_note(&service, &image, "Exported Note");
+        let export =
+            write_backup_carrying(std::slice::from_ref(&note), std::slice::from_ref(&blob));
+        service.purge_bookmark(note.id.unwrap()).unwrap();
+        assert!(service.repository.get(&blob.sha256).unwrap().is_none());
+
+        // Act
+        let loaded = service
+            .load_json_bookmarks(export.path().to_str().unwrap(), false, Some(false))
+            .unwrap();
+
+        // Assert
+        assert_eq!(loaded, 1);
+        let all = service.get_all_bookmarks(None, None).unwrap();
+        assert!(all.iter().any(|b| b.url == note.url));
+        let stored = service.repository.get(&blob.sha256).unwrap().unwrap();
+        assert_eq!(stored.data, image);
+    }
+
+    #[test]
+    fn given_export_carrying_altered_image_bytes_when_loading_then_fails_naming_the_sha_and_writes_nothing(
+    ) {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let (note, blob) = add_image_note(
+            &service,
+            b"\x89PNG\r\n\x1a\n original export bytes",
+            "Altered Export Note",
+        );
+        let altered = crate::domain::blob::Blob {
+            data: b"\x89PNG\r\n\x1a\n altered export bytes".to_vec(),
+            ..blob.clone()
+        };
+        let export = write_backup_carrying(std::slice::from_ref(&note), &[altered]);
+        service.purge_bookmark(note.id.unwrap()).unwrap();
+
+        // Act
+        let err = service
+            .load_json_bookmarks(export.path().to_str().unwrap(), false, Some(false))
+            .unwrap_err();
+
+        // Assert
+        assert!(
+            err.to_string().contains(&blob.sha256),
+            "names the sha: {err}"
+        );
+        let all = service.get_all_bookmarks(None, None).unwrap();
+        assert!(all.iter().all(|b| b.url != note.url), "nothing written");
+        assert!(
+            service.repository.get(&blob.sha256).unwrap().is_none(),
+            "altered bytes never stored"
         );
     }
 

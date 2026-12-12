@@ -12,6 +12,8 @@ pub struct BookmarkImportData {
     pub title: String,
     pub content: String,
     pub tags: HashSet<Tag>,
+    /// The images the export carried for this entry (`search --json --blobs`), not yet checked
+    pub blobs: Vec<Blob>,
 }
 
 /// One bookmark as bkmr's own JSON export (`bkmr search --json`) wrote it, read back for a

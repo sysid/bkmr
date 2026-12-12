@@ -22,6 +22,8 @@ struct JsonBookmark {
     title: String,
     description: String,
     tags: Vec<String>,
+    /// Only in exports made with `search --json --blobs`
+    blobs: Option<Vec<JsonBlob>>,
 }
 
 /// The fields of `bkmr search --json` that a restore needs; serde skips the others
@@ -45,6 +47,26 @@ fn backup_error(name: &str, reason: String) -> DomainError {
         "Backup entry {}: {}",
         name, reason
     )))
+}
+
+/// The images an entry carries, decoded. Undecodable data is a damaged image, like bytes that do
+/// not match the sha: kept without bytes, so that only the entries needing it fail (FR-014), not
+/// the whole file.
+fn decode_blobs(blobs: Option<&Vec<JsonBlob>>, name: &str) -> Vec<Blob> {
+    blobs
+        .into_iter()
+        .flatten()
+        .map(|blob| {
+            blob.to_blob().unwrap_or_else(|e| {
+                debug!(entry = %name, sha = %blob.sha256, error = %e, "Invalid base64");
+                Blob {
+                    sha256: blob.sha256.clone(),
+                    mime: blob.mime.clone(),
+                    data: Vec::new(),
+                }
+            })
+        })
+        .collect()
 }
 
 fn read_json_array<T: DeserializeOwned>(path: &str) -> DomainResult<Vec<T>> {
@@ -105,11 +127,13 @@ impl ImportRepository for JsonImportRepository {
                 }
             }
 
+            let blobs = decode_blobs(bookmark.blobs.as_ref(), &format!("'{}'", bookmark.title));
             imports.push(BookmarkImportData {
                 url: bookmark.url,
                 title: bookmark.title,
                 content: bookmark.description,
                 tags,
+                blobs,
             });
         }
 
@@ -145,19 +169,7 @@ impl ImportRepository for JsonImportRepository {
                             })
                     })
                     .transpose()?;
-                let blobs = entry
-                    .blobs
-                    .iter()
-                    .flatten()
-                    .map(|blob| {
-                        blob.to_blob().map_err(|e| {
-                            backup_error(
-                                &name,
-                                format!("image {}: invalid base64: {}", blob.sha256, e),
-                            )
-                        })
-                    })
-                    .collect::<DomainResult<Vec<Blob>>>()?;
+                let blobs = decode_blobs(entry.blobs.as_ref(), &name);
                 Ok(BackupEntry {
                     id: entry.id,
                     url: entry.url,
@@ -333,6 +345,36 @@ mod tests {
         let result = JsonImportRepository::new().read_backup(temp_file.path().to_str().unwrap());
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn given_image_with_invalid_base64_when_reading_backup_then_reads_it_as_damaged_and_keeps_the_other_entries(
+    ) -> DomainResult<()> {
+        // The bulk of a backup is image data: one damaged string must cost only its entry
+        let sha = "a".repeat(64);
+        let mut temp_file = NamedTempFile::new().unwrap();
+        write!(
+            temp_file,
+            r#"[{{"id": 1, "url": "![s](bkmr-blob:{sha})", "title": "Damaged", "description": "",
+                 "tags": ["_md_"],
+                 "blobs": [{{"sha256": "{sha}", "mime": "image/png", "data": "not base64!"}}]}},
+                {{"id": 2, "url": "echo ok", "title": "Intact", "description": "", "tags": []}}]"#
+        )
+        .expect("Failed to write to temp file");
+
+        let entries =
+            JsonImportRepository::new().read_backup(temp_file.path().to_str().unwrap())?;
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].blobs.len(), 1);
+        assert_eq!(entries[0].blobs[0].sha256, sha);
+        assert_eq!(
+            entries[0].blobs[0].verified_mime(),
+            None,
+            "a restore plans the entry as missing a damaged image"
+        );
+        assert_eq!(entries[1].url, "echo ok");
+        Ok(())
     }
 
     #[test]
