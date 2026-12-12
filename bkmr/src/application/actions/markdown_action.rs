@@ -409,18 +409,34 @@ impl MarkdownAction {
         // Get the content from bookmark URL field
         let content_or_path = &bookmark.url;
 
-        // Determine if the content is a file path or direct markdown
-        let markdown_content = if is_file_path(content_or_path) {
+        // Determine if the content is a file path or direct markdown. A stored bookmark shows
+        // images only from content stored in bkmr: collection and `--blobs` see the URL column,
+        // which for a file-backed bookmark holds the path, so an image shown from its file would
+        // vanish at the next collection. `open --file` renders a bookmark that is never stored
+        // (no ID) and keeps nothing alive, so its preview shows them.
+        // ponytail: unsupported rather than tracked; supporting it means reading every such file
+        // on each collection.
+        let rendered_markdown = if is_file_path(content_or_path) {
             debug!("Treating content as a file path: {}", content_or_path);
-            self.read_markdown_from_file(content_or_path)?
+            let markdown = self.read_markdown_from_file(content_or_path)?;
+            if bookmark.id.is_none() {
+                self.write_referenced_images(&markdown, dir)?
+            } else {
+                if !blob_refs(&markdown).is_empty() {
+                    warn!(path = %content_or_path, "bkmr-blob references in a markdown file");
+                    eprintln!(
+                        "Warning: images stored in bkmr work in notes stored in bkmr, not in \
+                         markdown files; the page shows their alt text"
+                    );
+                }
+                markdown
+            }
         } else {
             debug!("Treating content as direct markdown");
-            content_or_path.to_string()
+            // Skip template processing for markdown content to avoid conflicts with markdown
+            // syntax that may contain template-like patterns (e.g., {%} in code blocks)
+            self.write_referenced_images(content_or_path, dir)?
         };
-
-        // Skip template processing for markdown content to avoid conflicts with markdown syntax
-        // that may contain template-like patterns (e.g., {%} in code blocks, documentation)
-        let rendered_markdown = self.write_referenced_images(&markdown_content, dir)?;
 
         debug!("Rendering markdown content to HTML");
 
@@ -638,6 +654,58 @@ mod tests {
         assert!(html.contains("alt=\"lost\""), "{html}");
         let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(files.len(), 1, "only the page: {files:?}");
+    }
+
+    #[test]
+    fn given_stored_bookmark_of_a_markdown_file_referencing_a_stored_image_when_rendered_then_leaves_the_reference_unresolved(
+    ) {
+        // Arrange: only the URL column keeps an image alive, and a file-backed note holds a path
+        // there, so an image shown from a file would vanish at the next collection
+        let png = blob(b"\x89PNG\r\n\x1a\n in a file", "image/png");
+        let action = MarkdownAction::new(Arc::new(StubBlobs(vec![png.clone()])));
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("note.md");
+        fs::write(
+            &file,
+            format!("prose stays\n\n![shot](bkmr-blob:{})", png.sha256),
+        )
+        .unwrap();
+        let mut note = md_note(file.to_str().unwrap());
+        note.id = Some(7);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: the page and nothing else; the alt text is what the reader sees
+        let html = fs::read_to_string(&page).unwrap();
+        assert!(html.contains("prose stays"), "{html}");
+        assert!(html.contains("alt=\"shot\""), "{html}");
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(files.len(), 1, "only the page: {files:?}");
+    }
+
+    #[test]
+    fn given_markdown_file_previewed_with_open_file_when_rendered_then_shows_its_stored_images() {
+        // Arrange: `bkmr open --file` renders a bookmark that is never stored, so it has no ID
+        // and keeps nothing alive: a preview of a note before it is added
+        let png = blob(b"\x89PNG\r\n\x1a\n previewed", "image/png");
+        let action = MarkdownAction::new(Arc::new(StubBlobs(vec![png.clone()])));
+        let source = tempfile::tempdir().unwrap();
+        let file = source.path().join("draft.md");
+        fs::write(&file, format!("![shot](bkmr-blob:{})", png.sha256)).unwrap();
+        let preview = md_note(file.to_str().unwrap());
+        assert_eq!(preview.id, None);
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&preview, dir.path()).unwrap();
+
+        // Assert
+        let png_file = format!("{}.png", png.sha256);
+        assert_eq!(fs::read(dir.path().join(&png_file)).unwrap(), png.data);
+        let html = fs::read_to_string(page).unwrap();
+        assert!(html.contains(&format!("src=\"{png_file}\"")), "{html}");
     }
 
     #[test]
