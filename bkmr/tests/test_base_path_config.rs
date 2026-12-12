@@ -15,6 +15,7 @@ fn test_base_path_configuration() {
         base_paths,
         embeddings: Default::default(),
         history: Default::default(),
+        blobs: Default::default(),
         config_source: Default::default(),
         no_color: Default::default(),
     };
@@ -50,6 +51,7 @@ fn test_base_path_usage_examples() {
         base_paths,
         embeddings: Default::default(),
         history: Default::default(),
+        blobs: Default::default(),
         config_source: Default::default(),
         no_color: Default::default(),
     };
@@ -78,6 +80,7 @@ fn test_environment_variable_expansion() {
         base_paths,
         embeddings: Default::default(),
         history: Default::default(),
+        blobs: Default::default(),
         config_source: Default::default(),
         no_color: Default::default(),
     };

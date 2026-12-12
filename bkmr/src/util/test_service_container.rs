@@ -1,5 +1,6 @@
 // src/util/test_service_container.rs
 use crate::application::services::action_service::{ActionService, ActionServiceImpl};
+use crate::application::services::blob_service::{BlobService, BlobServiceImpl};
 use crate::application::services::bookmark_service::BookmarkService;
 use crate::application::services::interpolation_service::InterpolationService;
 use crate::application::services::tag_service::TagService;
@@ -7,6 +8,7 @@ use crate::application::services::template_service::TemplateService;
 use crate::application::{
     BookmarkServiceImpl, InterpolationServiceImpl, TagServiceImpl, TemplateServiceImpl,
 };
+use crate::config::BlobOpts;
 use crate::domain::action::BookmarkAction;
 use crate::domain::action_resolver::{ActionResolver, SystemTagActionResolver};
 use crate::domain::embedding::Embedder;
@@ -38,6 +40,7 @@ pub struct TestServiceContainer {
     pub bookmark_service: Arc<dyn BookmarkService>,
     pub tag_service: Arc<dyn TagService>,
     pub action_service: Arc<dyn ActionService>,
+    pub blob_service: Arc<dyn BlobService>,
 
     // Utility services
     pub clipboard_service: Arc<dyn ClipboardService>,
@@ -70,6 +73,11 @@ impl TestServiceContainer {
 
         let tag_service = Arc::new(TagServiceImpl::new(bookmark_repository.clone()));
 
+        let blob_service = Arc::new(BlobServiceImpl::new(
+            bookmark_repository.clone(),
+            BlobOpts::default().max_size,
+        ));
+
         let action_service = Self::create_test_action_service(
             &bookmark_repository,
             &interpolation_service,
@@ -84,6 +92,7 @@ impl TestServiceContainer {
             bookmark_service,
             tag_service,
             action_service,
+            blob_service,
             clipboard_service,
             interpolation_service,
             template_service,

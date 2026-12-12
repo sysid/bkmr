@@ -807,6 +807,7 @@ mod tests {
                 bookmark_service: test.bookmark_service.clone(),
                 tag_service: test.tag_service.clone(),
                 action_service: test.action_service.clone(),
+                blob_service: test.blob_service.clone(),
                 clipboard_service: Arc::new(DummyClipboardService::new()),
                 interpolation_service: test.interpolation_service.clone(),
                 template_service: test.template_service.clone(),
