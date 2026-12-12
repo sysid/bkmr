@@ -1,0 +1,177 @@
+// bkmr/src/infrastructure/repositories/sqlite/blob_repository.rs
+//! The `blobs` table. The same struct as the bookmark repository, so that reference checks and
+//! collection can run inside the transactions that write bookmarks and history.
+
+use crate::domain::blob::{sha256_hex, Blob};
+use crate::domain::error::DomainResult;
+use crate::domain::repositories::blob_repository::BlobRepository;
+use crate::infrastructure::repositories::sqlite::error::SqliteRepositoryError;
+use crate::infrastructure::repositories::sqlite::repository::SqliteBookmarkRepository;
+use crate::infrastructure::repositories::sqlite::schema::blobs;
+use diesel::prelude::*;
+use std::collections::HashSet;
+
+impl BlobRepository for SqliteBookmarkRepository {
+    fn put(&self, data: &[u8], mime: &str) -> DomainResult<String> {
+        let sha = sha256_hex(data);
+        let mut conn = self.get_connection()?;
+        // Same bytes, same key: a second put changes nothing, created_at included
+        diesel::insert_into(blobs::table)
+            .values((
+                blobs::sha256.eq(&sha),
+                blobs::mime.eq(mime),
+                blobs::data.eq(data),
+            ))
+            .on_conflict(blobs::sha256)
+            .do_nothing()
+            .execute(&mut conn)
+            .map_err(SqliteRepositoryError::DatabaseError)?;
+        Ok(sha)
+    }
+
+    fn get(&self, sha: &str) -> DomainResult<Option<Blob>> {
+        let mut conn = self.get_connection()?;
+        let row = blobs::table
+            .find(sha)
+            .select((blobs::mime, blobs::data))
+            .first::<(String, Vec<u8>)>(&mut conn)
+            .optional()
+            .map_err(SqliteRepositoryError::DatabaseError)?;
+        Ok(row.map(|(mime, data)| Blob {
+            sha256: sha.to_string(),
+            mime,
+            data,
+        }))
+    }
+
+    fn missing(&self, shas: &[String]) -> DomainResult<Vec<String>> {
+        if shas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.get_connection()?;
+        let stored: HashSet<String> = blobs::table
+            .filter(blobs::sha256.eq_any(shas))
+            .select(blobs::sha256)
+            .load(&mut conn)
+            .map_err(SqliteRepositoryError::DatabaseError)?
+            .into_iter()
+            .collect();
+        Ok(shas
+            .iter()
+            .filter(|sha| !stored.contains(*sha))
+            .cloned()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::testing::setup_test_db;
+    use diesel::sql_types::{Integer, Text};
+
+    const WEBP: &[u8] = b"RIFF\x24\0\0\0WEBPVP8L test image";
+
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = Integer)]
+        n: i32,
+    }
+
+    #[derive(QueryableByName)]
+    struct CreatedAt {
+        #[diesel(sql_type = Text)]
+        created_at: String,
+    }
+
+    fn count_blobs(repo: &SqliteBookmarkRepository) -> i32 {
+        let mut conn = repo.get_connection().unwrap();
+        diesel::sql_query("SELECT count(*) AS n FROM blobs")
+            .get_result::<Count>(&mut conn)
+            .unwrap()
+            .n
+    }
+
+    fn created_at(repo: &SqliteBookmarkRepository, sha: &str) -> String {
+        let mut conn = repo.get_connection().unwrap();
+        diesel::sql_query("SELECT created_at FROM blobs WHERE sha256 = ?1")
+            .bind::<Text, _>(sha)
+            .get_result::<CreatedAt>(&mut conn)
+            .unwrap()
+            .created_at
+    }
+
+    #[test]
+    fn given_bytes_when_put_then_returns_their_sha_and_get_returns_them() -> DomainResult<()> {
+        let repo = setup_test_db();
+
+        let sha = repo.put(WEBP, "image/webp")?;
+
+        assert_eq!(sha, sha256_hex(WEBP));
+        assert_eq!(
+            repo.get(&sha)?,
+            Some(Blob {
+                sha256: sha.clone(),
+                mime: "image/webp".to_string(),
+                data: WEBP.to_vec(),
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn given_stored_bytes_when_put_again_then_keeps_one_row_and_its_created_at() -> DomainResult<()>
+    {
+        let repo = setup_test_db();
+        let sha = repo.put(WEBP, "image/webp")?;
+        // An old stamp, so a rewrite by the second put would show
+        let mut conn = repo.get_connection().unwrap();
+        diesel::sql_query("UPDATE blobs SET created_at = '2020-01-01 00:00:00'")
+            .execute(&mut conn)
+            .unwrap();
+        drop(conn);
+
+        let again = repo.put(WEBP, "image/webp")?;
+
+        assert_eq!(again, sha);
+        assert_eq!(count_blobs(&repo), 1);
+        assert_eq!(created_at(&repo, &sha), "2020-01-01 00:00:00");
+        Ok(())
+    }
+
+    #[test]
+    fn given_new_blob_when_put_then_stamps_created_at() -> DomainResult<()> {
+        let repo = setup_test_db();
+
+        let sha = repo.put(WEBP, "image/webp")?;
+
+        assert!(
+            created_at(&repo, &sha).starts_with("20"),
+            "created_at is set on insert"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn given_unknown_sha_when_get_then_returns_none() -> DomainResult<()> {
+        let repo = setup_test_db();
+
+        assert_eq!(repo.get(&sha256_hex(b"never stored"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn given_known_and_unknown_shas_when_missing_then_returns_the_unknown_in_order(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let stored = repo.put(WEBP, "image/webp")?;
+        let unknown_a = sha256_hex(b"a");
+        let unknown_b = sha256_hex(b"b");
+
+        let missing = repo.missing(&[unknown_b.clone(), stored, unknown_a.clone()])?;
+
+        assert_eq!(missing, vec![unknown_b, unknown_a]);
+        assert!(repo.missing(&[])?.is_empty());
+        Ok(())
+    }
+}

@@ -11,6 +11,21 @@ pub const REF_PREFIX: &str = "bkmr-blob:";
 /// Length of a sha256 in hex
 const SHA_LEN: usize = 64;
 
+/// An image stored in the database
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blob {
+    pub sha256: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// sha256 of `data` as 64 lower-case hex: the key a blob is stored and referenced under. One
+/// function for storing and for checking a blob restored from a backup.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data))
+}
+
 fn is_sha_char(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
@@ -165,6 +180,19 @@ mod tests {
         ] {
             assert_eq!(parse_sha(&arg), None, "{arg:?} is not a sha");
         }
+    }
+
+    #[test]
+    fn given_bytes_when_sha256_hex_then_returns_lower_case_hex_digest() {
+        // sha256 of the empty input and of "abc", from FIPS 180-2
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
