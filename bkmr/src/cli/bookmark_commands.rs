@@ -20,6 +20,7 @@ use crate::domain::error_context::CliErrorContext;
 use crate::domain::history::{HistoryChange, HistoryCounts, HistoryEntry};
 use crate::domain::history_retention::HistoryRetention;
 use crate::domain::per_type::PerType;
+use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::domain::repositories::repository::BookmarkRepository;
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
@@ -56,7 +57,13 @@ pub fn format_action_description(base_description: &str, opener: Option<&String>
     }
 }
 
-#[instrument(skip(cli, bookmark_service, action_service, interpolation_service))]
+#[instrument(skip(
+    cli,
+    bookmark_service,
+    action_service,
+    interpolation_service,
+    blob_repository
+))]
 pub fn open(
     cli: Cli,
     bookmark_service: Arc<dyn BookmarkService>,
@@ -64,6 +71,7 @@ pub fn open(
     interpolation_service: Arc<
         dyn crate::application::services::interpolation_service::InterpolationService,
     >,
+    blob_repository: Arc<dyn BlobRepository>,
 ) -> CliResult<()> {
     if let Commands::Open {
         ids,
@@ -75,7 +83,8 @@ pub fn open(
     {
         if file {
             // Handle direct file viewing
-            handle_file_viewing(&ids).cli_context("handling direct file viewing")?;
+            handle_file_viewing(&ids, blob_repository)
+                .cli_context("handling direct file viewing")?;
         } else {
             // Handle bookmark opening (existing logic)
 
@@ -121,7 +130,7 @@ pub fn open(
 }
 
 /// Handle direct file viewing by creating a temporary bookmark and using existing markdown functionality
-fn handle_file_viewing(file_path: &str) -> CliResult<()> {
+fn handle_file_viewing(file_path: &str, blob_repository: Arc<dyn BlobRepository>) -> CliResult<()> {
     use crate::domain::action::BookmarkAction;
     use std::collections::HashSet;
 
@@ -143,7 +152,7 @@ fn handle_file_viewing(file_path: &str) -> CliResult<()> {
     eprintln!("Rendering file: {}", filename);
 
     // The markdown action already reads file paths given in the url field
-    let markdown_action = MarkdownAction::new();
+    let markdown_action = MarkdownAction::new(blob_repository);
 
     // Create a minimal bookmark structure - the MarkdownAction already handles file paths in url field
     let mut tags = HashSet::new();

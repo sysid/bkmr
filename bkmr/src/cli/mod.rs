@@ -38,6 +38,7 @@ pub fn execute_command_with_services(
             services.bookmark_service.clone(),
             services.action_service.clone(),
             services.interpolation_service.clone(),
+            services.bookmark_repository.clone(),
         ),
         Some(Commands::Add { .. }) => bookmark_commands::add(
             cli,

@@ -186,8 +186,12 @@ impl ServiceContainer {
         clipboard_service: &Arc<dyn ClipboardService>,
         config: &Settings,
     ) -> ApplicationResult<Arc<dyn ActionService>> {
-        let resolver =
-            Self::create_action_resolver(interpolation_service, clipboard_service, config)?;
+        let resolver = Self::create_action_resolver(
+            repository,
+            interpolation_service,
+            clipboard_service,
+            config,
+        )?;
         Ok(Arc::new(ActionServiceImpl::new(
             resolver,
             repository.clone(),
@@ -195,6 +199,7 @@ impl ServiceContainer {
     }
 
     fn create_action_resolver(
+        repository: &Arc<SqliteBookmarkRepository>,
         interpolation_service: &Arc<dyn InterpolationService>,
         clipboard_service: &Arc<dyn ClipboardService>,
         config: &Settings,
@@ -218,7 +223,8 @@ impl ServiceContainer {
             config.shell_opts.interactive,
         ));
 
-        let markdown_action: Box<dyn BookmarkAction> = Box::new(MarkdownAction::new());
+        let markdown_action: Box<dyn BookmarkAction> =
+            Box::new(MarkdownAction::new(repository.clone()));
 
         let env_action: Box<dyn BookmarkAction> =
             Box::new(EnvAction::new(interpolation_service.clone()));

@@ -63,14 +63,26 @@ pub fn blob_refs(text: &str) -> Vec<String> {
 
 /// `text` without the blob references; everything around them stays
 pub fn strip_blob_refs(text: &str) -> String {
-    let mut stripped = String::with_capacity(text.len());
+    replace_blob_refs(text, |_| Some(String::new()))
+}
+
+/// `text` with each reference replaced by what `replacement` returns for its sha; a reference it
+/// returns `None` for stays as it is
+pub fn replace_blob_refs(
+    text: &str,
+    mut replacement: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut replaced = String::with_capacity(text.len());
     let mut rest_start = 0;
-    for (range, _) in find_refs(text) {
-        stripped.push_str(&text[rest_start..range.start]);
-        rest_start = range.end;
+    for (range, sha) in find_refs(text) {
+        if let Some(new) = replacement(sha) {
+            replaced.push_str(&text[rest_start..range.start]);
+            replaced.push_str(&new);
+            rest_start = range.end;
+        }
     }
-    stripped.push_str(&text[rest_start..]);
-    stripped
+    replaced.push_str(&text[rest_start..]);
+    replaced
 }
 
 /// The sha of a bare sha or of a full reference, `None` for anything else
@@ -150,6 +162,30 @@ mod tests {
             strip_blob_refs(&text),
             "# ALB\n![screenshot]()\nprose ![]()"
         );
+    }
+
+    #[test]
+    fn given_references_when_replace_then_rewrites_only_those_given_a_replacement() {
+        let text = format!(
+            "![a](bkmr-blob:{SHA_A}) ![b](bkmr-blob:{SHA_B}) ![a again](bkmr-blob:{SHA_A})"
+        );
+
+        let replaced = replace_blob_refs(&text, |sha| (sha == SHA_A).then(|| "a.webp".to_string()));
+
+        assert_eq!(
+            replaced,
+            format!("![a](a.webp) ![b](bkmr-blob:{SHA_B}) ![a again](a.webp)")
+        );
+    }
+
+    #[test]
+    fn given_hex_run_longer_than_a_sha_when_replace_then_leaves_it() {
+        // Not a reference to SHA_A: the extra hex digit makes it a different, unknown sha
+        let text = format!("bkmr-blob:{SHA_A}0");
+
+        let replaced = replace_blob_refs(&text, |_| Some("a.webp".to_string()));
+
+        assert_eq!(replaced, text);
     }
 
     #[test]

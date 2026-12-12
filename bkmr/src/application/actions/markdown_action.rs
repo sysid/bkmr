@@ -1,15 +1,19 @@
 // src/application/actions/markdown_action.rs
 use crate::domain::action::BookmarkAction;
+use crate::domain::blob::{blob_refs, replace_blob_refs};
 use crate::domain::bookmark::Bookmark;
 use crate::domain::error::{DomainError, DomainResult};
+use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::util::path::{abspath, is_file_path};
 use chrono::{DateTime, Utc};
 use markdown::{to_html_with_options, Options};
 use regex::Regex;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
-use tracing::{debug, instrument};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing::{debug, instrument, warn};
 
 /// Represents a table of contents entry
 #[derive(Debug, Clone)]
@@ -21,12 +25,15 @@ struct TocEntry {
 
 /// Renders markdown, inline or from a file, to HTML and opens it in the browser. Opening does
 /// not write: embeddings are kept by the bookmark service and `bkmr backfill`.
-#[derive(Debug, Default)]
-pub struct MarkdownAction;
+#[derive(Debug)]
+pub struct MarkdownAction {
+    /// The images the markdown references as `bkmr-blob:<sha256>`
+    blob_repository: Arc<dyn BlobRepository>,
+}
 
 impl MarkdownAction {
-    pub fn new() -> Self {
-        Self
+    pub fn new(blob_repository: Arc<dyn BlobRepository>) -> Self {
+        Self { blob_repository }
     }
 
     /// Reads markdown content from a file path
@@ -371,9 +378,34 @@ fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-impl BookmarkAction for MarkdownAction {
-    #[instrument(skip(self, bookmark), level = "debug")]
-    fn execute(&self, bookmark: &Bookmark) -> DomainResult<()> {
+impl MarkdownAction {
+    /// Write each stored image `markdown` references into `dir` as `<sha>.<ext>` and return the
+    /// markdown with each such reference replaced by that file name. markdown-rs blanks every
+    /// `src` whose protocol is not http(s), so `bkmr-blob:` cannot reach the page as it is. A
+    /// reference to an image that is not stored stays, with a warning: the reader sees the alt
+    /// text and the rest of the note.
+    fn write_referenced_images(&self, markdown: &str, dir: &Path) -> DomainResult<String> {
+        let mut files: HashMap<String, String> = HashMap::new();
+        for sha in blob_refs(markdown) {
+            match self.blob_repository.get(&sha)? {
+                Some(blob) => {
+                    let file_name = format!("{sha}.{}", image_extension(&blob.mime));
+                    fs::write(dir.join(&file_name), &blob.data).map_err(|e| {
+                        DomainError::Other(format!("Failed to write image {file_name}: {e}"))
+                    })?;
+                    files.insert(sha, file_name);
+                }
+                None => {
+                    warn!(%sha, "Referenced image is not stored");
+                    eprintln!("Warning: image {sha} is not stored; the page shows its alt text");
+                }
+            }
+        }
+        Ok(replace_blob_refs(markdown, |sha| files.get(sha).cloned()))
+    }
+
+    /// Render the bookmark into `dir` as an HTML page and return the page's path
+    fn render_to_dir(&self, bookmark: &Bookmark, dir: &Path) -> DomainResult<PathBuf> {
         // Get the content from bookmark URL field
         let content_or_path = &bookmark.url;
 
@@ -388,7 +420,7 @@ impl BookmarkAction for MarkdownAction {
 
         // Skip template processing for markdown content to avoid conflicts with markdown syntax
         // that may contain template-like patterns (e.g., {%} in code blocks, documentation)
-        let rendered_markdown = markdown_content.clone();
+        let rendered_markdown = self.write_referenced_images(&markdown_content, dir)?;
 
         debug!("Rendering markdown content to HTML");
 
@@ -418,20 +450,12 @@ impl BookmarkAction for MarkdownAction {
             None => full_html,
         };
 
-        // Create a temporary HTML file with explicit .html extension
-        let temp_dir = tempfile::Builder::new()
-            .prefix("bkmr-markdown-")
-            .tempdir()
-            .map_err(|e| {
-                DomainError::Other(format!("Failed to create temporary directory: {}", e))
-            })?;
-
         // Create a file path with .html extension
         let safe_title = bookmark
             .title
             .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
         let file_name = format!("{}.html", safe_title);
-        let file_path = temp_dir.path().join(file_name);
+        let file_path = dir.join(file_name);
 
         // Create and write to the file
         let mut file = File::create(&file_path)
@@ -439,6 +463,22 @@ impl BookmarkAction for MarkdownAction {
 
         file.write_all(full_html.as_bytes())
             .map_err(|e| DomainError::Other(format!("Failed to write HTML to file: {}", e)))?;
+
+        Ok(file_path)
+    }
+}
+
+impl BookmarkAction for MarkdownAction {
+    #[instrument(skip(self, bookmark), level = "debug")]
+    fn execute(&self, bookmark: &Bookmark) -> DomainResult<()> {
+        // The page and the images it shows go into one directory
+        let temp_dir = tempfile::Builder::new()
+            .prefix("bkmr-markdown-")
+            .tempdir()
+            .map_err(|e| {
+                DomainError::Other(format!("Failed to create temporary directory: {}", e))
+            })?;
+        let file_path = self.render_to_dir(bookmark, temp_dir.path())?;
 
         debug!("Opening HTML file in browser: {:?}", file_path);
 
@@ -456,6 +496,17 @@ impl BookmarkAction for MarkdownAction {
 
     fn description(&self) -> &'static str {
         "Render markdown and open in browser"
+    }
+}
+
+/// File extension for a stored image's MIME type; only these four are ever stored
+fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "img",
     }
 }
 
@@ -497,6 +548,97 @@ fn split_marker<'a>(text: &'a str, marker: &str) -> (&'a str, &'a str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::blob::{sha256_hex, Blob};
+
+    /// Blobs served from memory: rendering only reads them
+    #[derive(Debug, Default)]
+    struct StubBlobs(Vec<Blob>);
+
+    impl BlobRepository for StubBlobs {
+        fn put(&self, _data: &[u8], _mime: &str) -> DomainResult<String> {
+            unimplemented!("rendering does not store")
+        }
+
+        fn get(&self, sha: &str) -> DomainResult<Option<Blob>> {
+            Ok(self.0.iter().find(|blob| blob.sha256 == sha).cloned())
+        }
+
+        fn missing(&self, _shas: &[String]) -> DomainResult<Vec<String>> {
+            unimplemented!("rendering does not check references")
+        }
+    }
+
+    fn no_blobs() -> Arc<dyn BlobRepository> {
+        Arc::new(StubBlobs::default())
+    }
+
+    fn blob(data: &[u8], mime: &str) -> Blob {
+        Blob {
+            sha256: sha256_hex(data),
+            mime: mime.to_string(),
+            data: data.to_vec(),
+        }
+    }
+
+    fn md_note(content: &str) -> Bookmark {
+        let tags = HashSet::from([Tag::new("_md_").unwrap()]);
+        Bookmark::new(content, "Image note", "", tags).unwrap()
+    }
+
+    #[test]
+    fn given_note_with_two_images_and_a_repeat_when_rendered_then_one_file_per_image_and_one_img_per_reference(
+    ) {
+        // Arrange
+        let webp = blob(b"RIFF\x24\0\0\0WEBPVP8L render a", "image/webp");
+        let png = blob(b"\x89PNG\r\n\x1a\n render b", "image/png");
+        let action = MarkdownAction::new(Arc::new(StubBlobs(vec![webp.clone(), png.clone()])));
+        let note = md_note(&format!(
+            "## Before\n![a](bkmr-blob:{a})\n## After\n![b](bkmr-blob:{b})\n\n![a again](bkmr-blob:{a})",
+            a = webp.sha256,
+            b = png.sha256
+        ));
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: files beside the page, with the stored bytes
+        let webp_file = format!("{}.webp", webp.sha256);
+        let png_file = format!("{}.png", png.sha256);
+        assert_eq!(fs::read(dir.path().join(&webp_file)).unwrap(), webp.data);
+        assert_eq!(fs::read(dir.path().join(&png_file)).unwrap(), png.data);
+        let html = fs::read_to_string(page).unwrap();
+        assert_eq!(
+            html.matches(&format!("src=\"{webp_file}\"")).count(),
+            2,
+            "{html}"
+        );
+        assert_eq!(
+            html.matches(&format!("src=\"{png_file}\"")).count(),
+            1,
+            "{html}"
+        );
+        assert!(!html.contains("bkmr-blob:"), "no reference left: {html}");
+    }
+
+    #[test]
+    fn given_reference_to_image_not_stored_when_rendered_then_renders_the_rest_without_failing() {
+        // Arrange: database edited outside bkmr
+        let action = MarkdownAction::new(no_blobs());
+        let missing = sha256_hex(b"not stored");
+        let note = md_note(&format!("prose stays\n\n![lost](bkmr-blob:{missing})"));
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: the page and nothing else; the alt text is what the reader sees
+        let html = fs::read_to_string(&page).unwrap();
+        assert!(html.contains("prose stays"), "{html}");
+        assert!(html.contains("alt=\"lost\""), "{html}");
+        let files: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(files.len(), 1, "only the page: {files:?}");
+    }
 
     #[test]
     fn given_document_containing_marker_text_when_render_document_then_leaves_it_as_text() {
@@ -525,7 +667,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create a temporary markdown file
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -549,7 +691,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create a test bookmark with direct markdown content
         let markdown = "# Test Markdown\n\nThis is a **test** with math: $$E = mc^2$$";
@@ -598,7 +740,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create a test bookmark with markdown table content
         let markdown = "# Test Table\n\n| Column 1 | Column 2 | Column 3 |\n| -------- | -------- | -------- |\n| Cell 1   | Cell 2   | Cell 3   |\n| Cell 4   | Cell 5   | Cell 6   |";
@@ -647,7 +789,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create a test bookmark with code blocks
         let markdown = "# Code Highlighting\n\n```rust\nfn main() {\n    println!(\"Hello, world!\");\n}\n```\n\n```python\ndef hello():\n    print(\"Hello, world!\")\n```";
@@ -695,7 +837,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = r#"<h1>Main Title</h1>
 <p>Some content</p>
 <h2>Section 1</h2>
@@ -734,7 +876,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = r#"<h1 id="existing-id">Title with ID</h1>
 <h2>Title without ID</h2>"#;
 
@@ -756,7 +898,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = r#"<h1>Introduction</h1>
 <h2>Introduction</h2>
 <h3>Introduction</h3>"#;
@@ -779,7 +921,7 @@ mod tests {
     #[test]
     fn given_identical_headings_when_extract_then_each_gets_the_id_its_toc_link_names() {
         // Same level and text, so the two tags are the same string
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = "<h2>Setup</h2>\n<p>one</p>\n<h2>Setup</h2>";
 
         let (processed_html, toc_entries) = action.extract_and_process_headers(html_content);
@@ -797,7 +939,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = r#"<h1>Title with <strong>bold</strong> and <em>italic</em></h1>
 <h2>Code: <code>function()</code></h2>"#;
 
@@ -819,7 +961,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = "<p>No headers here</p>";
 
         let (processed_html, toc_entries) = action.extract_and_process_headers(html_content);
@@ -833,7 +975,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let html_content = r#"<h1>H1 Title</h1>
 <h2>H2 Title</h2>
 <h3>H3 Title</h3>
@@ -860,7 +1002,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Test normal text
         assert_eq!(action.generate_header_id("Simple Title"), "simple-title");
@@ -892,7 +1034,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Test removing HTML tags
         assert_eq!(
@@ -929,7 +1071,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let toc_entries = vec![];
 
         let toc_html = action.generate_toc_html(&toc_entries);
@@ -942,7 +1084,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let toc_entries = vec![
             TocEntry {
                 level: 1,
@@ -983,7 +1125,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let toc_entries = vec![TocEntry {
             level: 1,
             title: "Title with & < > \" characters".to_string(),
@@ -1003,7 +1145,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create a temporary markdown file
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -1043,7 +1185,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create bookmark with direct markdown content
         let mut tags = HashSet::new();
@@ -1077,7 +1219,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         // Create bookmark with non-existent file path
         let mut tags = HashSet::new();
@@ -1112,7 +1254,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let html = r#"
             <p>Some content</p>
@@ -1131,7 +1273,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let html = r#"
             <img src="./local.png" alt="Local">
@@ -1152,7 +1294,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let html = r#"
             <link rel="stylesheet" href="./styles.css">
@@ -1175,7 +1317,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let html = "<p>No resources here</p>";
         let resources = action.extract_resource_paths(html);
@@ -1187,7 +1329,7 @@ mod tests {
         let _ = init_test_env();
         let _guard = EnvGuard::new();
 
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let html = r#"
             <img src="./single.png" alt="Single">
@@ -1223,7 +1365,7 @@ mod tests {
     #[test]
     fn given_absolute_image_path_when_link_resources_then_source_image_keeps_its_content() {
         // Arrange: the bug this guards against truncated the user's image to 0 bytes
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let (_dir, md_path, image_path) = source_tree_with_image("images/photo.png");
         let html = format!(r#"<img src="{}" alt="Photo">"#, image_path.display());
 
@@ -1237,7 +1379,7 @@ mod tests {
 
     #[test]
     fn given_relative_image_when_link_resources_then_points_at_source_file() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let (_dir, md_path, image_path) = source_tree_with_image("images/photo.png");
         let html = r#"<img src="./images/photo.png" alt="Photo">"#;
 
@@ -1251,7 +1393,7 @@ mod tests {
 
     #[test]
     fn given_parent_relative_image_when_link_resources_then_points_at_source_file() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let (_dir, md_path, image_path) = source_tree_with_image("../assets/logo.png");
         let html = r#"<img src="../assets/logo.png" alt="Logo">"#;
 
@@ -1265,7 +1407,7 @@ mod tests {
 
     #[test]
     fn given_directory_with_space_when_link_resources_then_url_is_percent_encoded() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let (_dir, md_path, image_path) = source_tree_with_image("my images/photo.png");
         let html = r#"<img src="my%20images/photo.png" alt="Photo">"#;
 
@@ -1277,7 +1419,7 @@ mod tests {
 
     #[test]
     fn given_missing_or_remote_resources_when_link_resources_then_leaves_them_unchanged() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
         let (_dir, md_path, _image_path) = source_tree_with_image("images/photo.png");
         let html = r#"<img src="./images/missing.png" alt="Missing">
 <img src="https://example.com/a.png" alt="Remote">"#;
@@ -1316,7 +1458,7 @@ mod tests {
     #[test]
     fn given_stored_bookmark_when_render_footer_then_shows_metadata() {
         use chrono::{TimeZone, Utc};
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let mut tags = HashSet::new();
         tags.insert(Tag::new("_md_").unwrap());
@@ -1342,7 +1484,7 @@ mod tests {
 
     #[test]
     fn given_never_accessed_bookmark_when_render_footer_then_says_never() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let mut bookmark = Bookmark::new("# Notes", "Notes", "", HashSet::new()).unwrap();
         bookmark.id = Some(1);
@@ -1357,7 +1499,7 @@ mod tests {
     #[test]
     fn given_unstored_bookmark_when_render_footer_then_returns_empty() {
         // `bkmr open --file` renders a temporary bookmark: its metadata would be made up
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let bookmark = Bookmark::new("# Notes", "Notes", "", HashSet::new()).unwrap();
 
@@ -1366,7 +1508,7 @@ mod tests {
 
     #[test]
     fn given_imported_bookmark_when_render_footer_then_shows_escaped_source_file() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let mut bookmark = Bookmark::new("# Notes", "Notes", "", HashSet::new()).unwrap();
         bookmark.id = Some(1);
@@ -1379,7 +1521,7 @@ mod tests {
 
     #[test]
     fn given_html_in_tag_when_render_footer_then_escapes_it() {
-        let action = MarkdownAction::new();
+        let action = MarkdownAction::new(no_blobs());
 
         let mut tags = HashSet::new();
         tags.insert(Tag::new("<script>").unwrap());
