@@ -592,6 +592,44 @@ Exit codes:
         #[command(subcommand)]
         command: SkillCommands,
     },
+    /// Store and read images that markdown notes reference as bkmr-blob:<sha256>
+    Blob {
+        #[command(subcommand)]
+        command: BlobCommands,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum BlobCommands {
+    /// Store an image and print its reference, bkmr-blob:<sha256>, as the only line on stdout
+    #[command(after_help = "Examples:
+  ref=$(bkmr blob put shot.webp)
+  bkmr add \"![screenshot]($ref)\" screenshot --title 'ALB 404' -t md --no-web
+
+Accepts PNG, JPEG, GIF and WebP up to [blobs] max_size in config.toml (default 65536 bytes).
+Storing the same bytes again prints the same reference.
+
+Exit codes:
+  0    image stored, reference printed
+  1    not an accepted image, too large, or the file could not be read
+  64   invalid arguments")]
+    Put {
+        /// Image file to store, or - to read it from stdin
+        source: String,
+    },
+    /// Write a stored image's bytes to stdout, unchanged
+    #[command(after_help = "Examples:
+  bkmr blob get bkmr-blob:<sha256> > shot.webp
+  bkmr blob get <sha256> > shot.webp
+
+Exit codes:
+  0    bytes written
+  1    no image stored under the sha, or the argument is no sha
+  64   invalid arguments")]
+    Get {
+        /// The sha256 (64 lower-case hex), bare or as bkmr-blob:<sha256>
+        sha: String,
+    },
 }
 
 #[derive(Subcommand, Clone)]
