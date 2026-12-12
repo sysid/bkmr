@@ -205,3 +205,110 @@ fn given_missing_file_when_blob_put_then_exits_1_naming_it() {
         .stdout("")
         .stderr(predicate::str::contains("no-such.webp"));
 }
+
+fn add_note(db: &Path, content: &str, title: &str) {
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", db)
+        .args([
+            "add",
+            content,
+            "blob-test",
+            "--title",
+            title,
+            "-t",
+            "md",
+            "--no-web",
+            "--no-embed",
+        ])
+        .assert()
+        .success();
+}
+
+fn search_json(db: &Path, extra: &[&str]) -> Vec<serde_json::Value> {
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", db)
+        .args(["search", "--np", "--json"])
+        .args(extra)
+        .arg("")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "search failed: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn entry<'a>(entries: &'a [serde_json::Value], title: &str) -> &'a serde_json::Value {
+    entries
+        .iter()
+        .find(|e| e["title"] == title)
+        .unwrap_or_else(|| panic!("no entry titled {title}: {entries:?}"))
+}
+
+#[test]
+fn given_note_with_image_when_search_json_blobs_then_its_entry_carries_the_image() {
+    // Arrange: one note with an image, one without
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let image = webp("search blobs");
+    let reference = put_file(&db, &write_file(&dir, "shot.webp", &image));
+    add_note(
+        &db,
+        &format!("![s]({})", reference.trim_end()),
+        "With Image",
+    );
+    add_note(&db, "# no image here", "Without Image");
+
+    // Act
+    let entries = search_json(&db, &["--blobs"]);
+
+    // Assert
+    use base64::Engine;
+    let blobs = entry(&entries, "With Image")["blobs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(blobs.len(), 1, "{blobs:?}");
+    assert_eq!(blobs[0]["sha256"], sha256_hex(&image));
+    assert_eq!(blobs[0]["mime"], "image/webp");
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(blobs[0]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(data, image);
+    assert_eq!(
+        entry(&entries, "Without Image")["blobs"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn given_note_with_image_when_search_json_without_blobs_then_output_has_no_blobs_key() {
+    // Arrange: agents read search --json; image bytes must not land in their context
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let reference = put_file(&db, &write_file(&dir, "shot.webp", &webp("no blobs")));
+    add_note(
+        &db,
+        &format!("![s]({})", reference.trim_end()),
+        "With Image",
+    );
+
+    // Act
+    let entries = search_json(&db, &[]);
+
+    // Assert
+    assert!(
+        entry(&entries, "With Image").get("blobs").is_none(),
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn given_blobs_without_json_when_search_then_exits_64() {
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["search", "--np", "--blobs", ""])
+        .assert()
+        .code(64);
+}

@@ -1,5 +1,6 @@
 // src/infrastructure/json.rs
 
+use crate::domain::blob::Blob;
 use crate::domain::bookmark::Bookmark;
 use crate::domain::error::{DomainError, DomainResult};
 use crate::domain::search::HybridSearchResult;
@@ -85,6 +86,29 @@ pub struct JsonBookmarkView {
     pub file_path: Option<String>,
     pub file_mtime: Option<String>,
     pub file_hash: Option<String>,
+    /// The images the content references; only with `search --json --blobs`, absent otherwise
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blobs: Option<Vec<JsonBlob>>,
+}
+
+/// A stored image in a JSON backup
+#[derive(Serialize)]
+pub struct JsonBlob {
+    pub sha256: String,
+    pub mime: String,
+    /// The bytes, standard base64
+    pub data: String,
+}
+
+impl From<&Blob> for JsonBlob {
+    fn from(blob: &Blob) -> Self {
+        use base64::Engine;
+        Self {
+            sha256: blob.sha256.clone(),
+            mime: blob.mime.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(&blob.data),
+        }
+    }
 }
 
 impl JsonBookmarkView {
@@ -110,6 +134,7 @@ impl JsonBookmarkView {
                 .and_then(|mtime| chrono::DateTime::from_timestamp(mtime as i64, 0))
                 .map(|dt| dt.to_rfc3339()),
             file_hash: bookmark.file_hash.clone(),
+            blobs: None,
         }
     }
 

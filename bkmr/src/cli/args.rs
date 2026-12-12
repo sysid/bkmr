@@ -78,6 +78,11 @@ pub enum Commands {
         #[arg(long = "json", help = "non-interactive mode, output as json")]
         is_json: bool,
 
+        /// With --json: add the images each bookmark references (sha256, mime, base64 data), so
+        /// the output is a backup `restore --from` brings back whole
+        #[arg(long = "blobs", requires = "is_json")]
+        blobs: bool,
+
         #[arg(short = 'l', long = "limit", help = "limit number of results")]
         limit: Option<i32>,
 
