@@ -169,6 +169,7 @@ fn state_name(state: &BackupRestoreState) -> &'static str {
         BackupRestoreState::FileBacked { .. } => "file",
         BackupRestoreState::Unchanged => "unchanged",
         BackupRestoreState::NoId => "no-id",
+        BackupRestoreState::MissingBlobs { .. } => "missing-images",
     }
 }
 
@@ -182,6 +183,20 @@ fn state_detail(state: &BackupRestoreState) -> String {
         BackupRestoreState::FileBacked { file_path } => {
             format!("imported from {}: change the file instead", file_path)
         }
+        BackupRestoreState::MissingBlobs {
+            shas,
+            damaged: true,
+        } => format!(
+            "images {} in the backup do not match their bytes: the backup was changed",
+            shas.join(", ")
+        ),
+        BackupRestoreState::MissingBlobs {
+            shas,
+            damaged: false,
+        } => format!(
+            "images {} neither stored nor in the backup: made without --blobs?",
+            shas.join(", ")
+        ),
         _ => String::new(),
     }
 }
@@ -392,6 +407,10 @@ fn plan_json(selection: &[&BackupRestoreItem]) -> Vec<serde_json::Value> {
                 BackupRestoreState::FileBacked { file_path } => {
                     entry["file_path"] = serde_json::json!(file_path);
                 }
+                BackupRestoreState::MissingBlobs { shas, damaged } => {
+                    entry["missing_images"] = serde_json::json!(shas);
+                    entry["damaged"] = serde_json::json!(damaged);
+                }
                 _ => {}
             }
             entry
@@ -416,6 +435,7 @@ mod tests {
             id,
             title: title.to_string(),
             state,
+            blobs: Vec::new(),
         }
     }
 

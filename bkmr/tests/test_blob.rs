@@ -312,3 +312,146 @@ fn given_blobs_without_json_when_search_then_exits_64() {
         .assert()
         .code(64);
 }
+
+/// `search --json [--blobs]` written to a file, the way a backup is made
+fn write_backup(dir: &TempDir, db: &Path, extra: &[&str]) -> PathBuf {
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", db)
+        .args(["search", "--np", "--json"])
+        .args(extra)
+        .arg("")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "backup failed: {output:?}");
+    write_file(dir, "backup.json", &output.stdout)
+}
+
+fn purge(db: &Path, id: &str) {
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", db)
+        .args(["delete", "--force", id])
+        .write_stdin("y\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn given_backup_with_blobs_when_note_purged_and_restored_then_note_and_image_bytes_come_back() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let image = webp("restore round trip");
+    let reference = put_file(&db, &write_file(&dir, "shot.webp", &image));
+    let content = format!("![s]({})", reference.trim_end());
+    add_note(&db, &content, "Round Trip");
+    let id = entry(&search_json(&db, &[]), "Round Trip")["id"].to_string();
+    let backup = write_backup(&dir, &db, &["--blobs"]);
+    purge(&db, &id);
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "get", &sha256_hex(&image)])
+        .assert()
+        .code(1);
+
+    // Act
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["restore", "--from"])
+        .arg(&backup)
+        .arg("--yes")
+        .assert()
+        .success();
+
+    // Assert
+    assert_eq!(entry(&search_json(&db, &[]), "Round Trip")["url"], content);
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "get", &sha256_hex(&image)])
+        .assert()
+        .success()
+        .stdout(image);
+}
+
+#[test]
+fn given_image_larger_than_a_lowered_limit_when_restoring_from_backup_then_it_comes_back() {
+    // Arrange: stored under the default limit, which was lowered before the restore (B2)
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let mut image = webp("lowered limit");
+    image.resize(500, b'x');
+    let reference = put_file(&db, &write_file(&dir, "shot.webp", &image));
+    add_note(
+        &db,
+        &format!("![s]({})", reference.trim_end()),
+        "Large Image",
+    );
+    let id = entry(&search_json(&db, &[]), "Large Image")["id"].to_string();
+    let backup = write_backup(&dir, &db, &["--blobs"]);
+    purge(&db, &id);
+    let config = write_file(&dir, "config.toml", b"[blobs]\nmax_size = 100\n");
+
+    // Act
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .arg("--config")
+        .arg(&config)
+        .args(["restore", "--from"])
+        .arg(&backup)
+        .arg("--yes")
+        .assert()
+        .success();
+
+    // Assert
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "get", &sha256_hex(&image)])
+        .assert()
+        .success()
+        .stdout(image);
+}
+
+#[test]
+fn given_backup_without_blobs_when_planning_restore_of_purged_note_then_it_is_missing_images_with_a_hint(
+) {
+    // Arrange: plain --json, so the backup has no images
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let image = webp("backup without blobs");
+    let reference = put_file(&db, &write_file(&dir, "shot.webp", &image));
+    add_note(
+        &db,
+        &format!("![s]({})", reference.trim_end()),
+        "No Blobs Backup",
+    );
+    let id = entry(&search_json(&db, &[]), "No Blobs Backup")["id"].clone();
+    let backup = write_backup(&dir, &db, &[]);
+    purge(&db, &id.to_string());
+
+    // Act
+    let json = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["restore", "--from"])
+        .arg(&backup)
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let text = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["restore", "--from"])
+        .arg(&backup)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+
+    // Assert
+    let plan: Vec<serde_json::Value> = serde_json::from_slice(&json.stdout).unwrap();
+    let item = plan.iter().find(|item| item["id"] == id).unwrap();
+    assert_eq!(item["state"], "missing-images");
+    assert_eq!(
+        item["missing_images"],
+        serde_json::json!([sha256_hex(&image)])
+    );
+    assert_eq!(item["damaged"], false);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("without --blobs"), "hint: {text}");
+}

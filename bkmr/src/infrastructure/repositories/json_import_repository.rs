@@ -1,10 +1,12 @@
 // src/infrastructure/repositories/json_import_repository.rs
 
+use crate::domain::blob::Blob;
 use crate::domain::error::{DomainError, DomainResult, RepositoryError};
 use crate::domain::repositories::import_repository::{
     BackupEntry, BookmarkImportData, ImportRepository,
 };
 use crate::domain::tag::Tag;
+use crate::infrastructure::json::JsonBlob;
 use chrono::{DateTime, Utc};
 use crossterm::style::Stylize;
 use serde::de::DeserializeOwned;
@@ -34,6 +36,8 @@ struct JsonBackupEntry {
     embeddable: Option<bool>,
     file_path: Option<String>,
     created_at: Option<String>,
+    /// Only in exports made with `search --json --blobs`
+    blobs: Option<Vec<JsonBlob>>,
 }
 
 fn backup_error(name: &str, reason: String) -> DomainError {
@@ -141,6 +145,19 @@ impl ImportRepository for JsonImportRepository {
                             })
                     })
                     .transpose()?;
+                let blobs = entry
+                    .blobs
+                    .iter()
+                    .flatten()
+                    .map(|blob| {
+                        blob.to_blob().map_err(|e| {
+                            backup_error(
+                                &name,
+                                format!("image {}: invalid base64: {}", blob.sha256, e),
+                            )
+                        })
+                    })
+                    .collect::<DomainResult<Vec<Blob>>>()?;
                 Ok(BackupEntry {
                     id: entry.id,
                     url: entry.url,
@@ -151,6 +168,7 @@ impl ImportRepository for JsonImportRepository {
                     embeddable: entry.embeddable,
                     file_path: entry.file_path,
                     created_at,
+                    blobs,
                 })
             })
             .collect()

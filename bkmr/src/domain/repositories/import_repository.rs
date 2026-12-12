@@ -1,4 +1,5 @@
 // src/domain/repositories/import_repository.rs
+use crate::domain::blob::Blob;
 use crate::domain::error::DomainResult;
 use crate::domain::tag::Tag;
 use chrono::{DateTime, Utc};
@@ -29,6 +30,8 @@ pub struct BackupEntry {
     /// Set for a bookmark imported from a file, which then decides its content
     pub file_path: Option<String>,
     pub created_at: Option<DateTime<Utc>>,
+    /// The images the export carried for this entry (`search --json --blobs`), not yet checked
+    pub blobs: Vec<Blob>,
 }
 
 /// File import data with metadata for tracking file-based bookmarks

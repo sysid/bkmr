@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use crate::application::error::{ApplicationError, ApplicationResult};
-use crate::domain::blob::{parse_sha, sha256_hex, sniff_image_mime, Blob, REF_PREFIX};
+use crate::domain::blob::{parse_sha, sniff_image_mime, Blob, REF_PREFIX};
 use crate::domain::error_context::ApplicationErrorContext;
 use crate::domain::repositories::blob_repository::BlobRepository;
 use tracing::instrument;
@@ -17,10 +17,6 @@ pub trait BlobService: Send + Sync {
 
     /// The stored image under a bare sha or a full reference
     fn get(&self, sha_or_ref: &str) -> ApplicationResult<Blob>;
-
-    /// Store an image carried by a backup, after checking that its bytes are an image and match
-    /// its sha. No size limit: a lowered limit must not make old backups unrestorable.
-    fn restore(&self, blob: &Blob) -> ApplicationResult<()>;
 }
 
 #[derive(Debug)]
@@ -80,25 +76,6 @@ impl BlobService for BlobServiceImpl {
             .get(&sha)
             .app_context("reading image")?
             .ok_or_else(|| ApplicationError::Other(format!("No image stored under {sha}")))
-    }
-
-    #[instrument(skip(self, blob), level = "debug", fields(sha = %blob.sha256))]
-    fn restore(&self, blob: &Blob) -> ApplicationResult<()> {
-        // Both checks before the write, so a damaged or edited backup never stores anything
-        let mime = image_mime(&blob.data)?;
-        let actual = sha256_hex(&blob.data);
-        if actual != blob.sha256 {
-            return Err(ApplicationError::Validation(format!(
-                "image {} in the backup does not match its bytes (sha256 {}): the backup was \
-                 changed",
-                blob.sha256, actual
-            )));
-        }
-        // The sniffed type, not the one the backup names: the bytes decide what is served
-        self.repository
-            .put(&blob.data, mime)
-            .app_context("restoring image")?;
-        Ok(())
     }
 }
 
@@ -288,75 +265,5 @@ mod tests {
 
         // Assert
         assert!(err.contains(&not_a_sha), "names the argument: {err}");
-    }
-
-    #[test]
-    fn given_backup_image_over_the_limit_when_restore_then_stores_it() {
-        // Arrange: a lowered limit must not make old backups unrestorable (B2)
-        let _env = init_test_env();
-        let _guard = EnvGuard::new();
-        let (service, repository) = service_with_limit(100);
-        let image = png_of_len(1000, 5);
-        let blob = Blob {
-            sha256: sha256_hex(&image),
-            mime: "image/png".to_string(),
-            data: image.clone(),
-        };
-
-        // Act
-        service.restore(&blob).unwrap();
-
-        // Assert
-        assert_eq!(repository.get(&blob.sha256).unwrap().unwrap().data, image);
-    }
-
-    #[test]
-    fn given_backup_image_with_altered_bytes_when_restore_then_rejects_naming_the_sha() {
-        // Arrange: bytes edited after the backup was made no longer match their sha
-        let _env = init_test_env();
-        let _guard = EnvGuard::new();
-        let (service, repository) = service_with_limit(65536);
-        let original = png_of_len(100, 6);
-        let altered = png_of_len(100, 7);
-        let blob = Blob {
-            sha256: sha256_hex(&original),
-            mime: "image/png".to_string(),
-            data: altered.clone(),
-        };
-
-        // Act
-        let err = service.restore(&blob).unwrap_err().to_string();
-
-        // Assert
-        assert!(err.contains(&blob.sha256), "names the sha: {err}");
-        assert!(!is_stored(&repository, &original), "nothing under the sha");
-        assert!(
-            !is_stored(&repository, &altered),
-            "nothing under the bytes' own sha"
-        );
-    }
-
-    #[test]
-    fn given_backup_blob_that_is_no_image_when_restore_then_rejects_and_stores_nothing() {
-        // Arrange: matching sha, but SVG bytes; a backup is input from outside like the clipboard
-        let _env = init_test_env();
-        let _guard = EnvGuard::new();
-        let (service, repository) = service_with_limit(65536);
-        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
-        let blob = Blob {
-            sha256: sha256_hex(&svg),
-            mime: "image/png".to_string(),
-            data: svg.clone(),
-        };
-
-        // Act
-        let err = service.restore(&blob).unwrap_err().to_string();
-
-        // Assert
-        assert!(
-            err.contains("PNG, JPEG, GIF or WebP"),
-            "names the reason: {err}"
-        );
-        assert!(!is_stored(&repository, &svg), "nothing stored");
     }
 }

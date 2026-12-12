@@ -92,12 +92,24 @@ pub struct JsonBookmarkView {
 }
 
 /// A stored image in a JSON backup
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct JsonBlob {
     pub sha256: String,
     pub mime: String,
     /// The bytes, standard base64
     pub data: String,
+}
+
+impl JsonBlob {
+    /// The blob with its bytes decoded, as the backup carries it: not checked against its sha
+    pub fn to_blob(&self) -> Result<Blob, base64::DecodeError> {
+        use base64::Engine;
+        Ok(Blob {
+            sha256: self.sha256.clone(),
+            mime: self.mime.clone(),
+            data: base64::engine::general_purpose::STANDARD.decode(&self.data)?,
+        })
+    }
 }
 
 impl From<&Blob> for JsonBlob {

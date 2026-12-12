@@ -19,6 +19,14 @@ pub struct Blob {
     pub data: Vec<u8>,
 }
 
+impl Blob {
+    /// The MIME type of an intact blob: its bytes are an accepted image and hash to its sha.
+    /// `None` for anything else, so a blob from outside (a backup) is checked before it is stored.
+    pub fn verified_mime(&self) -> Option<&'static str> {
+        sniff_image_mime(&self.data).filter(|_| sha256_hex(&self.data) == self.sha256)
+    }
+}
+
 /// sha256 of `data` as 64 lower-case hex: the key a blob is stored and referenced under. One
 /// function for storing and for checking a blob restored from a backup.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -162,6 +170,42 @@ mod tests {
             strip_blob_refs(&text),
             "# ALB\n![screenshot]()\nprose ![]()"
         );
+    }
+
+    #[test]
+    fn given_intact_image_when_verified_then_returns_its_mime() {
+        let data = b"\x89PNG\r\n\x1a\n intact".to_vec();
+        let blob = Blob {
+            sha256: sha256_hex(&data),
+            mime: "image/png".to_string(),
+            data,
+        };
+
+        assert_eq!(blob.verified_mime(), Some("image/png"));
+    }
+
+    #[test]
+    fn given_bytes_changed_after_hashing_when_verified_then_none() {
+        let blob = Blob {
+            sha256: sha256_hex(b"\x89PNG\r\n\x1a\n original"),
+            mime: "image/png".to_string(),
+            data: b"\x89PNG\r\n\x1a\n changed".to_vec(),
+        };
+
+        assert_eq!(blob.verified_mime(), None);
+    }
+
+    #[test]
+    fn given_svg_with_matching_sha_when_verified_then_none() {
+        // The sha only proves the bytes are unchanged, not that they are safe to render
+        let data = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+        let blob = Blob {
+            sha256: sha256_hex(&data),
+            mime: "image/png".to_string(),
+            data,
+        };
+
+        assert_eq!(blob.verified_mime(), None);
     }
 
     #[test]

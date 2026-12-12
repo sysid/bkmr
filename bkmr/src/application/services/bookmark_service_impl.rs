@@ -6,7 +6,7 @@ use crate::application::error::{ApplicationError, ApplicationResult};
 use crate::application::services::bookmark_service::{
     BackupRestoreItem, BackupRestoreState, BookmarkService, ImportReport, RestorePreview,
 };
-use crate::domain::blob::blob_refs;
+use crate::domain::blob::{blob_refs, Blob};
 use crate::domain::bookmark::{Bookmark, BookmarkBuilder};
 use crate::domain::embedding::Embedder;
 use crate::domain::embedding_policy::EmbeddingPolicy;
@@ -204,6 +204,56 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkServiceImpl<R> {
                 })
             }
         }
+    }
+
+    /// The images a restorable entry needs that are not stored must come intact from the backup.
+    /// Returns the state with the images to store before writing, or `MissingBlobs` naming the
+    /// ones that are damaged in the backup or not in it at all. Images that are still stored are
+    /// used as they are, whatever the backup carries for them.
+    fn plan_backup_images(
+        &self,
+        entry: &BackupEntry,
+        state: BackupRestoreState,
+    ) -> ApplicationResult<(BackupRestoreState, Vec<Blob>)> {
+        if !matches!(
+            state,
+            BackupRestoreState::Changed { .. } | BackupRestoreState::Deleted { .. }
+        ) {
+            return Ok((state, Vec::new()));
+        }
+        let not_stored = self
+            .repository
+            .missing(&blob_refs(&entry.url))
+            .app_context("checking the images a backup entry references")?;
+
+        let (mut carried, mut damaged, mut absent) = (Vec::new(), Vec::new(), Vec::new());
+        for sha in not_stored {
+            match entry.blobs.iter().find(|blob| blob.sha256 == sha) {
+                Some(blob) if blob.verified_mime().is_some() => carried.push(blob.clone()),
+                Some(_) => damaged.push(sha),
+                None => absent.push(sha),
+            }
+        }
+        // A damaged image is the harder problem: report it first
+        if !damaged.is_empty() {
+            return Ok((
+                BackupRestoreState::MissingBlobs {
+                    shas: damaged,
+                    damaged: true,
+                },
+                Vec::new(),
+            ));
+        }
+        if !absent.is_empty() {
+            return Ok((
+                BackupRestoreState::MissingBlobs {
+                    shas: absent,
+                    damaged: false,
+                },
+                Vec::new(),
+            ));
+        }
+        Ok((state, carried))
     }
 
     /// Write a deleted bookmark again under its old ID. Embeds before writing, so that a failed
@@ -930,10 +980,12 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkService for BookmarkService
             .into_iter()
             .map(|entry| {
                 let state = self.plan_backup_entry(&entry)?;
+                let (state, blobs) = self.plan_backup_images(&entry, state)?;
                 Ok(BackupRestoreItem {
                     id: entry.id,
                     title: entry.title,
                     state,
+                    blobs,
                 })
             })
             .collect()
@@ -941,17 +993,34 @@ impl<R: BookmarkRepository + BlobRepository> BookmarkService for BookmarkService
 
     #[instrument(skip(self), level = "debug")]
     fn apply_backup_restore(&self, item: &BackupRestoreItem) -> ApplicationResult<Bookmark> {
+        if !item.is_restorable() {
+            return Err(ApplicationError::Validation(format!(
+                "Backup entry {} is not restorable: {:?}",
+                item.id
+                    .map_or_else(|| format!("'{}'", item.title), |id| format!("#{}", id)),
+                item.state
+            )));
+        }
+        // Images first: the bookmark write rejects content whose images are not stored (FR-006).
+        // Checked again, the item may not come from `plan_backup_restore`. No size limit: a
+        // lowered limit must not make an old backup unrestorable.
+        for blob in &item.blobs {
+            let mime = blob.verified_mime().ok_or_else(|| {
+                ApplicationError::Validation(format!(
+                    "Image {} in the backup does not match its bytes",
+                    blob.sha256
+                ))
+            })?;
+            self.repository
+                .put(&blob.data, mime)
+                .with_app_context(|| format!("restoring image {}", blob.sha256))?;
+        }
         match &item.state {
             BackupRestoreState::Changed { restored, .. } => {
                 self.update_bookmark((**restored).clone(), false)
             }
             BackupRestoreState::Deleted { restored } => self.reinsert((**restored).clone()),
-            other => Err(ApplicationError::Validation(format!(
-                "Backup entry {} is not restorable: {:?}",
-                item.id
-                    .map_or_else(|| format!("'{}'", item.title), |id| format!("#{}", id)),
-                other
-            ))),
+            _ => unreachable!("checked by is_restorable above"),
         }
     }
 
@@ -1662,6 +1731,190 @@ mod tests {
         assert_eq!(restored.url, "echo gone");
         assert_eq!(restored.tags, tag_set(&["_snip_", "demo"]));
         assert_eq!(restored.created_at, Some(created));
+    }
+
+    /// Writes `bookmarks` the way `bkmr search --json --blobs` does: each entry carries the
+    /// blobs among `blobs` that its content references
+    fn write_backup_carrying(
+        bookmarks: &[Bookmark],
+        blobs: &[crate::domain::blob::Blob],
+    ) -> tempfile::NamedTempFile {
+        use crate::infrastructure::json::{JsonBlob, JsonBookmarkView};
+        let mut views = JsonBookmarkView::from_domain_collection(bookmarks, None);
+        for (view, bookmark) in views.iter_mut().zip(bookmarks) {
+            let refs = crate::domain::blob::blob_refs(&bookmark.url);
+            view.blobs = Some(
+                blobs
+                    .iter()
+                    .filter(|blob| refs.contains(&blob.sha256))
+                    .map(JsonBlob::from)
+                    .collect(),
+            );
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(&mut file, &views).unwrap();
+        file
+    }
+
+    fn add_image_note(
+        service: &BookmarkServiceImpl<SqliteBookmarkRepository>,
+        image: &[u8],
+        title: &str,
+    ) -> (Bookmark, crate::domain::blob::Blob) {
+        let sha = service.repository.put(image, "image/png").unwrap();
+        let note = service
+            .add_bookmark(
+                &format!("{title}\n\n![shot](bkmr-blob:{sha})"),
+                Some(title),
+                None,
+                Some(&tag_set(&["_md_"])),
+                false,
+                Some(false),
+                None,
+            )
+            .unwrap();
+        let blob = crate::domain::blob::Blob {
+            sha256: sha,
+            mime: "image/png".to_string(),
+            data: image.to_vec(),
+        };
+        (note, blob)
+    }
+
+    #[test]
+    fn given_backup_carrying_the_image_of_a_purged_note_when_restoring_then_note_and_image_come_back(
+    ) {
+        // Arrange: purge takes the image along (FR-010)
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let image = b"\x89PNG\r\n\x1a\n restore round trip".to_vec();
+        let (note, blob) = add_image_note(&service, &image, "Round Trip Note");
+        let id = note.id.unwrap();
+        let backup =
+            write_backup_carrying(std::slice::from_ref(&note), std::slice::from_ref(&blob));
+        service.purge_bookmark(id).unwrap();
+        assert!(service.repository.get(&blob.sha256).unwrap().is_none());
+
+        // Act
+        let plan = service
+            .plan_backup_restore(backup.path().to_str().unwrap())
+            .unwrap();
+        service.apply_backup_restore(plan_item(&plan, id)).unwrap();
+
+        // Assert
+        assert_eq!(service.get_bookmark(id).unwrap().unwrap().url, note.url);
+        let stored = service.repository.get(&blob.sha256).unwrap().unwrap();
+        assert_eq!(stored.data, image);
+    }
+
+    #[test]
+    fn given_backup_with_altered_image_bytes_when_planning_then_that_entry_is_missing_damaged_images_and_the_other_restores(
+    ) {
+        // Arrange
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let (note, blob) = add_image_note(
+            &service,
+            b"\x89PNG\r\n\x1a\n original bytes",
+            "Damaged Note",
+        );
+        let plain = add_snippet(&service, "echo plain", "Plain");
+        let altered = crate::domain::blob::Blob {
+            data: b"\x89PNG\r\n\x1a\n altered bytes".to_vec(),
+            ..blob.clone()
+        };
+        let backup = write_backup_carrying(&[note.clone(), plain.clone()], &[altered]);
+        service.purge_bookmark(note.id.unwrap()).unwrap();
+        service.delete_bookmark(plain.id.unwrap()).unwrap();
+
+        // Act
+        let plan = service
+            .plan_backup_restore(backup.path().to_str().unwrap())
+            .unwrap();
+
+        // Assert: the damaged entry names the sha and stays out; the other one restores
+        let damaged = plan_item(&plan, note.id.unwrap());
+        assert!(
+            matches!(&damaged.state, BackupRestoreState::MissingBlobs { shas, damaged: true } if shas == &vec![blob.sha256.clone()]),
+            "{:?}",
+            damaged.state
+        );
+        assert!(!damaged.is_restorable());
+        service
+            .apply_backup_restore(plan_item(&plan, plain.id.unwrap()))
+            .unwrap();
+        assert!(service.get_bookmark(plain.id.unwrap()).unwrap().is_some());
+        assert!(
+            service.repository.get(&blob.sha256).unwrap().is_none(),
+            "altered bytes never stored"
+        );
+    }
+
+    #[test]
+    fn given_backup_without_images_for_a_purged_note_when_planning_then_it_is_missing_images_not_damaged(
+    ) {
+        // Arrange: a backup made with plain --json
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let (note, blob) = add_image_note(
+            &service,
+            b"\x89PNG\r\n\x1a\n backup without blobs",
+            "Lost Image Note",
+        );
+        let backup = write_backup(std::slice::from_ref(&note));
+        service.purge_bookmark(note.id.unwrap()).unwrap();
+
+        // Act
+        let plan = service
+            .plan_backup_restore(backup.path().to_str().unwrap())
+            .unwrap();
+
+        // Assert
+        let item = plan_item(&plan, note.id.unwrap());
+        assert!(
+            matches!(&item.state, BackupRestoreState::MissingBlobs { shas, damaged: false } if shas == &vec![blob.sha256.clone()]),
+            "{:?}",
+            item.state
+        );
+    }
+
+    #[test]
+    fn given_image_removed_by_an_edit_but_kept_by_history_when_planning_then_backup_needs_not_carry_it(
+    ) {
+        // Arrange: the saved state of the edit keeps the image stored (FR-008)
+        let _env = init_test_env();
+        let _guard = EnvGuard::new();
+        let (service, _vectors) = create_service_with_recorded_vectors();
+        let (note, _blob) = add_image_note(
+            &service,
+            b"\x89PNG\r\n\x1a\n kept by history",
+            "Edited Note",
+        );
+        let backup = write_backup(std::slice::from_ref(&note));
+        let mut edited = note.clone();
+        edited.url = "image dropped".to_string();
+        service.update_bookmark(edited, false).unwrap();
+
+        // Act
+        let plan = service
+            .plan_backup_restore(backup.path().to_str().unwrap())
+            .unwrap();
+
+        // Assert
+        let item = plan_item(&plan, note.id.unwrap());
+        assert!(
+            matches!(item.state, BackupRestoreState::Changed { .. }),
+            "{:?}",
+            item.state
+        );
+        service.apply_backup_restore(item).unwrap();
+        assert_eq!(
+            service.get_bookmark(note.id.unwrap()).unwrap().unwrap().url,
+            note.url
+        );
     }
 
     #[test]
