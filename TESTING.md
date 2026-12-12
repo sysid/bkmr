@@ -10,7 +10,7 @@ procedures. Other documents link here instead of repeating commands.
  ─────────────────────      ────────────────────────     ─────────────────────────
  unit tests (src/**)        hsearch: 9 pass/fail checks  editors: nvim, IntelliJ
  integration (tests/**)                                  hsearch: TC-01 … TC-14
- LSP over stdio
+ LSP over stdio                                          image notes: IMG-01 … IMG-32
    (tests/lsp)
 
  shared fixtures: bkmr/tests/resources/datasets/*.json (datasets), loaded by
@@ -241,6 +241,90 @@ Setup: `bash scripts/test/hsearch/setup.sh && export BKMR_DB_URL=/tmp/bkmr_hsear
 `verify.sh` automates TC-05, 07, 10 and 12. It covers three more only in part: TC-08 checks that
 exact mode returns results, not its speed; TC-11 checks for tab-separated output, not the columns
 or the absence of color; TC-13 checks for an ID list, not ordering or the tag filter.
+
+### Image notes TC catalogue
+
+Images stored with `bkmr blob put` and referenced from markdown notes as `bkmr-blob:<sha256>`
+(design: wiki [Images in Notes](https://github.com/sysid/bkmr/wiki/Content-Types#images-in-notes)).
+L1 covers each case below except the browser checks (marked 👁); this catalogue walks the whole
+feature once by hand, in order: later cases use the shell variables and notes of earlier ones.
+macOS (`sips`); needs `jq`, `sqlite3`, `uv`.
+
+Setup, from the repo root, in one shell. The local build comes first on `PATH`, and
+`BKMR_DB_URL` points at a throwaway database, so your real one is never touched:
+
+```bash
+cargo build --manifest-path bkmr/Cargo.toml
+export PATH="$PWD/bkmr/target/debug:$PATH" T=$(mktemp -d)
+export BKMR_DB_URL="$T/img.db"
+bkmr create-db "$BKMR_DB_URL"
+cp docs/bkmr-logo.png "$T/a.png"                                  # 20 KB PNG
+sips -s format jpeg docs/bkmr-logo.png --out "$T/b.jpg" >/dev/null  # 15 KB JPEG, a second image
+sips -Z 64 docs/bkmr-logo.png --out "$T/c.png" >/dev/null           # 3 KB PNG, a third image
+cp docs/bkmr4-bookmarks.png "$T/big.png"                          # 69 KB: over the default limit
+printf '<svg xmlns="http://www.w3.org/2000/svg"/>' > "$T/x.svg"
+Z=$(printf '%064d' 0)                                             # a sha that is never stored
+nid() { bkmr search --np --json "" | jq -r --arg t "$1" '.[] | select(.title==$t) | .id'; }
+```
+
+**Store and read** (FR-001 … FR-005, FR-015, FR-016)
+
+| TC | Command | Expected |
+|---|---|---|
+| IMG-01 put file | `a=$(bkmr blob put "$T/a.png"); echo "$a"; shasum -a 256 "$T/a.png"` | one line `bkmr-blob:<64 hex>`; the hex equals the `shasum` |
+| IMG-02 put stdin, again | `bkmr blob put - < "$T/a.png"; sqlite3 "$BKMR_DB_URL" 'select count(*) from blobs'` | the same reference as IMG-01; count `1` |
+| IMG-03 get | `bkmr blob get "$a" \| cmp - "$T/a.png" && bkmr blob get "${a#bkmr-blob:}" \| cmp - "$T/a.png" && echo same` | `same`: bytes unchanged, by reference and by bare sha |
+| IMG-04 SVG refused | `bkmr blob put "$T/x.svg"; echo "exit=$?"` | stderr names PNG, JPEG, GIF or WebP; stdout empty; `exit=1`; blob count still `1` |
+| IMG-05 over limit | `bkmr blob put "$T/big.png"; echo "exit=$?"` | stderr names 68910 bytes and the limit 65536; `exit=1` |
+| IMG-06 raised limit | `printf '[blobs]\nmax_size = 131072\n' > "$T/big.toml"; bkmr --config "$T/big.toml" blob put "$T/big.png"` | a reference; `--config` replaces your config.toml, `BKMR_DB_URL` still applies |
+| IMG-07 mistyped key | `printf '[blobs]\nmax_sise = 1\n' > "$T/bad.toml"; bkmr --config "$T/bad.toml" blob get "$a"; echo "exit=$?"` | error names `max_sise`; `exit=64` |
+| IMG-08 unknown sha | `bkmr blob get "$Z"; echo "exit=$?"` | stderr names the sha; stdout empty; `exit=1` |
+| IMG-09 not a sha | `bkmr blob get ABC; echo "exit=$?"` | stderr names `'ABC'`; `exit=1` |
+| IMG-10 defaults | `bkmr --generate-config \| grep -A1 '^\[blobs\]'; bkmr blob put --help \| tail -4` | `max_size = 65536`; help ends with the exit codes 0, 1, 64 |
+
+**Notes and `open`** (FR-006, FR-007)
+
+| TC | Command | Expected |
+|---|---|---|
+| IMG-11 note with two images and a repeat | `b=$(bkmr blob put "$T/b.jpg"); bkmr add "$(printf '## Logo\n![a](%s)\n## JPEG\n![b](%s)\n\nagain: ![a](%s)' "$a" "$b" "$a")" imgtest --title Two -t md --no-web; bkmr open "$(nid Two)"` | 👁 browser: logo under *Logo*, JPEG under *JPEG*, logo again at the end |
+| IMG-12 files beside the page | `ls "$(ls -td "${TMPDIR:-/tmp}"/bkmr-markdown-* \| head -1)"` | `Two.html`, `<sha a>.png`, `<sha b>.jpg`: one file per image, though `a` is referenced twice |
+| IMG-13 unknown reference refused | `bkmr add "![x](bkmr-blob:$Z)" imgtest --title Bad -t md --no-web; echo "exit=$?"; nid Bad` | stderr names the sha; `exit=1`; `nid` prints nothing |
+| IMG-14 edit refused | `bkmr edit "$(nid Two)"`, replace the sha of `a` by `$Z`'s value (64 zeros), save | the save fails naming the sha; `bkmr show "$(nid Two)"` still has `a` |
+| IMG-15 `open --file` | `printf '# File\n![a](%s)\n' "$a" > "$T/n.md"; bkmr open --file "$T/n.md"` | 👁 the logo shows |
+| IMG-16 image missing at open | `sqlite3 "$BKMR_DB_URL" "delete from blobs where sha256='${b#bkmr-blob:}'"; bkmr open "$(nid Two)"` | 👁 the page opens; the JPEG's place shows its alt text `b`; stderr warns naming the sha. Repair: `bkmr blob put "$T/b.jpg"` |
+| IMG-17 search by sha | `bkmr search --np "${a#bkmr-blob:}"` | finds `Two`: full-text search keeps the sha (embeddings leave it out, L1 only) |
+
+**Lifecycle** (FR-008 … FR-010)
+
+| TC | Command | Expected |
+|---|---|---|
+| IMG-18 plain delete keeps it | `c=$(bkmr blob put "$T/c.png"); bkmr add "![c]($c)" imgtest --title Cee -t md --no-web; id=$(nid Cee); bkmr delete --yes "$id"; bkmr blob get "$c" \| cmp - "$T/c.png" && echo kept` | `kept`: the saved delete state still references it |
+| IMG-19 undo brings it back | `bkmr history "$id"`, then `bkmr restore <history-id from the first column>`; `bkmr open "$id"` | `Cee` is back under its ID; 👁 the image shows |
+| IMG-20 purge removes it | `bkmr delete --force "$id"` (answer `y`); `bkmr blob get "$c"; echo "exit=$?"` | `exit=1`: gone with its last reference |
+| IMG-21 bytes scrubbed | `uv run --no-project python -c 'import sys,pathlib as p; P=lambda f: (lambda d: d[d.index(b"IDAT")+8:][:32])(p.Path(f).read_bytes()); db=b"".join(f.read_bytes() for f in p.Path(sys.argv[3]).glob("img.db*")); print("purged c:", P(sys.argv[1]) in db, " stored a:", P(sys.argv[2]) in db)' "$T/c.png" "$T/a.png" "$T"` | `purged c: False  stored a: True`: no pixel data of `c` left in the database or its `-wal`; `a` is the control that the probe finds stored images. (Probe inside IDAT: the header bytes are shared metadata that `a` also has) |
+| IMG-22 shared image survives | `bkmr add "shared ![a]($a)" imgtest --title Shared -t md --no-web; bkmr delete --force "$(nid Shared)"` (answer `y`); `bkmr blob get "$a" \| cmp - "$T/a.png" && echo kept` | `kept`: `Two` still references `a` |
+| IMG-23 edit with no history | `printf '[history.retention]\n_md_ = 0\n' > "$T/ret0.toml"; bkmr add "![c]($(bkmr blob put "$T/c.png"))" imgtest --title Dee -t md --no-web; bkmr --config "$T/ret0.toml" update --url 'no image' "$(nid Dee)"; bkmr blob get "$c"; echo "exit=$?"` | `exit=1`: no saved state keeps it |
+| IMG-24 orphan from a bare put | `bkmr blob put "$T/c.png"; bkmr add x imgtest --title Tmp --no-web; bkmr delete --yes "$(nid Tmp)"; bkmr blob get "$c" >/dev/null; echo "exit=$?"`, then age it by two days and delete again: `sqlite3 "$BKMR_DB_URL" "update blobs set created_at = datetime('now','-2 days') where sha256 = '${c#bkmr-blob:}'"; bkmr add y imgtest --title Tmp2 --no-web; bkmr delete --yes "$(nid Tmp2)"; bkmr blob get "$c"; echo "exit=$?"` | first `exit=0`: an image no note uses yet is kept for a day; then `exit=1`: removed by the next write that deletes something |
+
+**Backup and restore** (FR-012 … FR-014, FR-006)
+
+| TC | Command | Expected |
+|---|---|---|
+| IMG-25 no bytes by default | `bkmr search --json --np "" \| grep -c '"blobs"'` | `0` |
+| IMG-26 `--blobs` | `bkmr search --json --blobs --np "" > "$T/full.json"; jq '.[] \| {title, n: (.blobs \| length)}' "$T/full.json"` | `Two` has 2 (each image once), every other entry 0; `jq -r '.[] \| select(.title=="Two") \| .blobs[0].data' "$T/full.json" \| base64 -d \| cmp - "$T/a.png"` is silent |
+| IMG-27 `--blobs` alone | `bkmr search --blobs --np ""; echo "exit=$?"` | names the missing `--json`; `exit=64` |
+| IMG-28 round trip | `bkmr search --json --np "" > "$T/plain.json"`; `id=$(nid Two); bkmr delete --force "$id"` (answer `y`); `bkmr restore --from "$T/full.json"` (answer `y`) | plan lists `Two` as `deleted`; it returns under its ID; `bkmr blob get "$a" \| cmp - "$T/a.png"` silent; 👁 `bkmr open "$id"` shows both images |
+| IMG-29 backup without images | `bkmr delete --force "$id"` (answer `y`); `bkmr restore --from "$T/plain.json" --dry-run`; `bkmr restore --from "$T/plain.json" --dry-run --json \| jq '.[] \| select(.state=="missing-images")'`; `bkmr restore --from "$T/plain.json" --ids "$id" --yes; echo "exit=$?"` | plan: `missing-images` with *made without --blobs?*; JSON names both shas, `"damaged": false`; `exit=1`, `Two` stays deleted |
+| IMG-30 damaged backup | `jq '(.[] \| select(.title=="Two") \| .blobs[0].data) \|= "iVBORw0KGgo="' "$T/full.json" > "$T/bad.json"; bkmr restore --from "$T/bad.json" --dry-run` | `Two` is `missing-images` with *the backup was changed*; `bkmr blob get "$a"; echo "exit=$?"` gives `exit=1` (nothing stored) |
+| IMG-31 lowered limit (B2) | `printf '[blobs]\nmax_size = 100\n' > "$T/small.toml"; bkmr --config "$T/small.toml" restore --from "$T/full.json" --yes` | `Two` restored though its images exceed 100 bytes; `bkmr blob get "$a" \| cmp - "$T/a.png"` silent |
+
+**Import** (FR-006 through `import-files`)
+
+| TC | Command | Expected |
+|---|---|---|
+| IMG-32 one bad file | `mkdir "$T/notes"; printf -- '---\nname: ok\ntype: _md_\n---\nfine\n' > "$T/notes/a.md"; printf -- '---\nname: bad\ntype: _md_\n---\n![x](bkmr-blob:%s)\n' "$Z" > "$T/notes/b.md"; bkmr import-files "$T/notes" --dry-run; echo "exit=$?"; bkmr import-files "$T/notes"; echo "exit=$?"; nid ok` | both runs name the sha and give `exit=1`; `nid ok` prints nothing: no file was imported. Control: `mkdir "$T/good"; cp "$T/notes/a.md" "$T/good/"; bkmr import-files "$T/good"; nid ok` prints an ID |
+
+Clean up: `rm -r "$T" "${TMPDIR:-/tmp}"/bkmr-markdown-*`.
 
 ## Debug logging
 
