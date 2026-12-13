@@ -14,54 +14,54 @@ categories = ["command-line-utilities"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-arboard = { version = "3.6.1", features = ["wayland-data-control"] }
-base64 = "0.22.1"
-chrono = { version = "0.4.45", features = ["serde"] }
-clap = { version = "4.6.7", features = ["unstable-doc"] }
-clap_complete = "4.6.11"
-clap_complete_nushell = "4.6.2"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+base64 = "0.23.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["unstable-doc"] }
+clap_complete = "4.6.12"
+clap_complete_nushell = "4.6.3"
 crossterm = "0.29.0"
 # ratatui version pinned to match skim's dependency
 ratatui = "0.30.2"
 derive_builder = "0.20.2"
-diesel = { version = "2.3.13", features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35", "r2d2"] }
-diesel_migrations = "2.3.2"
+diesel = { version = "2.4.1", features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35", "r2d2"] }
+diesel_migrations = "2.4.0"
 dirs = "7.0.0"
 fs_extra = "1.3.0"
 hex = "0.4.3"
-ignore = "0.4.33"
+ignore = "0.4.35"
 itertools = "0.15.0"
 markdown = "1.0.0"
 md5 = "0.8.1"
-minijinja = "2.24.0"
-fastembed = { version = "7", default-features = false, features = ["hf-hub-rustls-tls", "image-models"] }
-open = "5.4.4"
-regex = "1.13.1"
+minijinja = "3.1.0"
+fastembed = { version = "7.8", default-features = false, features = ["hf-hub-rustls-tls", "image-models", "onig"] }
+open = "5.4.5"
+regex = "1.13.2"
 reqwest = {version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }  # https://github.com/sysid/bkmr/issues/6#issuecomment-1435966997
+rusqlite = { version = "0.43.0", features = ["bundled"] }  # https://github.com/sysid/bkmr/issues/6#issuecomment-1435966997
 sqlite-vec = "0.1.9"
-rustyline = "18.0.1"
+rustyline = "19.0.0"
 select = "0.6.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
-serde_with = {version = "3.24.0", features =["chrono"] }
-sha2 = "0.11.0"
+serde_with = {version = "3.25.0", features =["chrono"] }
+sha2 = "0.11.3"
 shellexpand = "3.1.2"
-skim = "5.7"
+skim = "5.9"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-url = "2.5.8"
+url = "2.5.9"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 # LSP dependencies (always included)
 tower-lsp-server = "0.23"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "time", "process", "sync"] }
 async-trait = "0.1"
-similar = "3.2.1"
+similar = "3.3.0"
 
 [features]
 default = ["ort-download-binaries"]

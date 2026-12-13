@@ -287,6 +287,40 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    fn engine() -> MiniJinjaEngine {
+        MiniJinjaEngine::new(Arc::new(SystemShellExecutor::new()))
+    }
+
+    #[test]
+    fn given_unset_variable_with_positional_default_when_env_then_renders_default() {
+        // The form the wiki documents: env("NAME", "default")
+        let rendered = engine()
+            .render_url(r#"url={{ env("BKMR_TEST_UNSET_VARIABLE", "http://localhost:8000") }}"#)
+            .unwrap();
+
+        assert_eq!(rendered, "url=http://localhost:8000");
+    }
+
+    #[test]
+    fn given_unset_variable_without_default_when_env_then_renders_empty() {
+        let rendered = engine()
+            .render_url(r#"<{{ env("BKMR_TEST_UNSET_VARIABLE") }}>"#)
+            .unwrap();
+
+        assert_eq!(rendered, "<>");
+    }
+
+    #[test]
+    fn given_default_as_keyword_when_env_then_fails_instead_of_rendering_a_map() {
+        // minijinja 2 passed the keyword arguments on as a map and rendered {"default": "x"}
+        let result = engine().render_url(r#"{{ env("BKMR_TEST_UNSET_VARIABLE", default="x") }}"#);
+
+        assert!(
+            matches!(result, Err(InterpolationError::Rendering(_))),
+            "got {result:?}"
+        );
+    }
+
     #[test]
     fn given_command_list_with_variables_when_execute_then_runs_all_of_it() {
         // Templates are trusted code: shell syntax such as `;`, `$` and `$(( ))` is allowed
