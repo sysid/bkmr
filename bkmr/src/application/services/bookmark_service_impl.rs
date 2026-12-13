@@ -570,7 +570,10 @@ impl<R: BookmarkRepository> BookmarkService for BookmarkServiceImpl<R> {
         // that is taken, and the vector store must not end up describing text the row does not have.
         self.repository
             .update(&bookmark)
-            .with_app_context(|| format!("updating bookmark with ID {:?}", bookmark.id))?;
+            .with_app_context(|| match bookmark.id {
+                Some(id) => format!("updating bookmark with ID {id}"),
+                None => "updating bookmark without ID".to_string(),
+            })?;
 
         if let (Some(id), Some(embedding)) = (bookmark.id, embedding) {
             self.vector_repository

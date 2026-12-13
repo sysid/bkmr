@@ -3543,3 +3543,40 @@ fn given_update_that_succeeds_when_updating_then_each_change_is_reported_after_t
         "Updating: Example (ID 1)\nTitle set to: New\nDescription set to: Desc\n"
     );
 }
+
+#[test]
+fn given_duplicate_url_when_updating_then_error_line_reads_the_cause_once_with_a_plain_id() {
+    // Arrange: a second bookmark, to be given the first one's URL
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("errors.db");
+    create_db_with_one_bookmark(&db);
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args([
+            "add",
+            "https://other.example",
+            "t",
+            "--no-web",
+            "--no-embed",
+        ])
+        .assert()
+        .success();
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["update", "--url", "https://example.com", "2"])
+        .output()
+        .expect("run bkmr update");
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "\nError updating bookmark with ID 2: Database error: updating bookmark with ID 2: \
+             UNIQUE constraint failed: bookmarks.URL\n"
+        ),
+        "stderr: {stderr}"
+    );
+}
+
