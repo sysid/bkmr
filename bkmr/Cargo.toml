@@ -33,7 +33,7 @@ ignore = "0.4.35"
 itertools = "0.15.0"
 markdown = "1.0.0"
 md5 = "0.8.1"
-minijinja = "2.24.0"
+minijinja = "3.1.0"
 fastembed = { version = "7.8", default-features = false, features = ["hf-hub-rustls-tls", "image-models", "onig"] }
 open = "5.4.5"
 regex = "1.13.2"
