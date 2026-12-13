@@ -1,0 +1,306 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# ///
+"""Turn a clipboard screenshot into a bkmr markdown note with the image stored in the database.
+
+  bkmr-image-note 'ALB 404: listener rules evaluate twice' aws,alb
+  bkmr-image-note -c 8 'Grafana: p99 latency spike' grafana     # 8 colours: about a fifth smaller
+  bkmr-image-note --db /tmp/scratch.db 'try it out'             # never touch the real database
+  bkmr-image-note -i 'ALB 404' aws                              # then open the note in bkmr edit
+
+Pipeline (macOS):
+  pngpaste -> sips (Retina 2x -> 1x) -> pngquant (16 colours, no dithering) -> cwebp (lossless)
+  -> Vision OCR -> bkmr blob put -> bkmr add "![screenshot](bkmr-blob:<sha256>)" -t md
+
+The note is tagged `screenshot` and `note` plus the given tags. Its content is only the image
+reference, so `bkmr open` renders just the screenshot; the OCR text goes to the description, which
+bkmr indexes for full-text search. Pick a title that says what the screenshot means: semantic
+search sees title and tags, not the description. With -i the note is stored first, then opened in
+`bkmr edit`: quitting the editor without changes keeps it as it is.
+
+Why these settings (measured on real screenshots):
+  - 1x: a Retina capture halved reads like a non-Retina screen, and it is the largest single
+    saving (3-4x). Nothing goes below 1x unless asked for (-s, -w): text turns unreadable.
+  - 16 colours, lossless WebP: ~20 KB for a region capture, sharp text edges, accent colours
+    kept. Lossy WebP/AVIF blur text at the same size.
+  - No dithering: its noise sits on text edges and breaks the flat runs lossless compression
+    lives on; the file is the same size or smaller and OCR reads the same.
+  - -s halves (factor 0.5 exactly): other factors smear pixel-aligned text into intermediate
+    shades, and the lossless file grows instead of shrinking.
+
+bkmr refuses images above `[blobs] max_size` (config.toml, default 64 KiB). The script then
+stops and says how to make the capture smaller; it never degrades the image on its own.
+
+Requires: macOS, Homebrew `pngpaste pngquant webp`, Xcode Command Line Tools (swiftc, for the
+OCR helper ocr-image.swift next to this script, compiled once into the cache), bkmr >= 8.11.
+"""
+
+import argparse
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_COLOURS = 16
+RETINA_DPI = 144
+IMAGE_TOOLS = ("pngpaste", "sips", "pngquant", "cwebp", "bkmr")
+
+# resolve(): the script may be called through a symlink on PATH; the Swift source lives next to
+# the real file.
+OCR_SOURCE = Path(__file__).resolve().parent / "ocr-image.swift"
+
+log = logging.getLogger("bkmr-image-note")
+
+
+class NoteError(Exception):
+    """A failure the user can act on; main() prints it and exits 1."""
+
+
+def setup_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(levelname)s: %(message)s" if verbose else "%(message)s",
+        stream=sys.stderr,
+        force=True,
+    )
+
+
+def run(cmd: list[str], capture: bool = True) -> subprocess.CompletedProcess:
+    log.debug("+ %s", shlex.join(cmd))
+    # check=False: every caller turns a failure into a NoteError that says what went wrong.
+    return subprocess.run(cmd, check=False, capture_output=capture, text=True)
+
+
+def colours(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if not 2 <= n <= 256:
+        raise argparse.ArgumentTypeError(f"colours must be a number from 2 to 256: {value}")
+    return n
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="bkmr-image-note",
+        description="Clipboard screenshot -> bkmr markdown note, image stored in the database.",
+    )
+    parser.add_argument("title", nargs="?", help="note title: say what the screenshot means")
+    parser.add_argument(
+        "tags", nargs="?", default="", help="comma-separated tags (+ screenshot, note)"
+    )
+    parser.add_argument(
+        "-s",
+        dest="half",
+        action="store_true",
+        help="halve after scaling to 1x: about a third smaller, small text gets soft",
+    )
+    parser.add_argument(
+        "-c",
+        dest="colours",
+        type=colours,
+        default=DEFAULT_COLOURS,
+        help="palette size, 2-256 (default 16; 8 saves about a fifth but greys accent colours)",
+    )
+    parser.add_argument(
+        "-w", dest="max_width", type=int, help="maximum width in pixels (shrinks text below 1x)"
+    )
+    parser.add_argument("--db", help="bkmr database (default: BKMR_DB_URL or config.toml)")
+    parser.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="open the new note in `bkmr edit` to refine title, tags or OCR text",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="debug output to stderr")
+    parser.add_argument("-e", "--edit", action="store_true", help="open this script in $EDITOR")
+    args = parser.parse_args(argv)
+    if not args.edit and not args.title:
+        parser.error("the title is required")
+    return args
+
+
+def edit_script() -> int:
+    # EDITOR may carry flags ("code -w"). An empty EDITOR counts as unset.
+    editor = shlex.split(os.environ.get("EDITOR") or "vi")
+    return subprocess.call([*editor, str(Path(__file__).resolve())])
+
+
+def check_tools() -> None:
+    missing = [t for t in IMAGE_TOOLS if not shutil.which(t)]
+    if missing:
+        raise NoteError(
+            f"missing tools: {', '.join(missing)} "
+            "(macOS: brew install pngpaste pngquant webp; bkmr: see its README)"
+        )
+
+
+def sips_property(image: Path, name: str) -> float:
+    out = run(["sips", "-g", name, str(image)]).stdout
+    match = re.search(rf"{name}:\s*([\d.]+)", out)
+    if not match:
+        raise NoteError(f"sips cannot read {name} of {image}")
+    return float(match.group(1))
+
+
+def read_clipboard(work: Path) -> Path:
+    clip = work / "clip.png"
+    if run(["pngpaste", str(clip)]).returncode != 0 or not clip.exists():
+        raise NoteError("clipboard holds no image: capture a region with Cmd-Ctrl-Shift-4")
+    return clip
+
+
+def target_width(width: int, dpi: float, half: bool, max_width: int | None) -> int:
+    target = width // 2 if dpi >= RETINA_DPI else width
+    if half:
+        target //= 2
+    if max_width is not None:
+        target = min(target, max_width)
+    return target
+
+
+def scale(png: Path, half: bool, max_width: int | None) -> None:
+    width = int(sips_property(png, "pixelWidth"))
+    target = target_width(width, sips_property(png, "dpiWidth"), half, max_width)
+    if target < width and run(["sips", "--resampleWidth", str(target), str(png)]).returncode:
+        raise NoteError(f"sips cannot scale the screenshot to {target} px")
+
+
+def encode(png: Path, n_colours: int, work: Path) -> Path:
+    quant, webp = work / "quant.png", work / "note.webp"
+    steps = [
+        [
+            "pngquant",
+            str(n_colours),
+            "--nofs",
+            "--strip",
+            "--force",
+            "--output",
+            str(quant),
+            str(png),
+        ],
+        ["cwebp", "-quiet", "-lossless", "-z", "9", str(quant), "-o", str(webp)],
+    ]
+    for cmd in steps:
+        result = run(cmd)
+        if result.returncode != 0:
+            raise NoteError(f"{cmd[0]} failed: {result.stderr.strip()}")
+    return webp
+
+
+def ocr_helper() -> Path:
+    """The compiled OCR helper; compiles ocr-image.swift on first use or after it changed."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    binary = cache / "bkmr-image-note" / "ocr-image"
+    if binary.exists() and binary.stat().st_mtime >= OCR_SOURCE.stat().st_mtime:
+        return binary
+    if not shutil.which("swiftc"):
+        raise NoteError("swiftc missing, needed once for the OCR helper: xcode-select --install")
+    log.info("compiling the OCR helper once (~30 s): %s", binary)
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    result = run(["swiftc", "-O", "-o", str(binary), str(OCR_SOURCE)])
+    if result.returncode != 0:
+        raise NoteError(f"cannot compile {OCR_SOURCE}: {result.stderr.strip()}")
+    return binary
+
+
+def ocr(image: Path) -> str:
+    result = run([str(ocr_helper()), str(image)])
+    if result.returncode != 0:
+        raise NoteError(f"OCR failed on the screenshot: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def bkmr(*args: str, db: str | None) -> list[str]:
+    # --db after the subcommand words: bkmr takes it on every subcommand.
+    return ["bkmr", *args, *(["--db", db] if db else [])]
+
+
+def store(webp: Path, db: str | None) -> str:
+    result = run(bkmr("blob", "put", db=db) + [str(webp)])
+    if result.returncode != 0:
+        raise NoteError(
+            f"bkmr refused the image ({webp.stat().st_size} bytes): {result.stderr.strip()}\n"
+            "To make it smaller: capture a smaller region, or retry with -c 8 (fewer colours) or "
+            "-s (half size, small text gets soft). Or raise [blobs] max_size in bkmr's config.toml."
+        )
+    return result.stdout.strip()
+
+
+def add_note(ref: str, text: str, args: argparse.Namespace) -> int | None:
+    """Add the note and return its ID, or None when bkmr's output does not name one."""
+    tags = ",".join(t for t in ("screenshot", "note", args.tags) if t)
+    cmd = bkmr("add", f"![screenshot]({ref})", tags, db=args.db)
+    cmd += ["--title", args.title, "--type", "md", "--no-web"]
+    if text:
+        cmd += ["--description", text]
+    # bkmr prints its result line, "Added bookmark: <title> (ID: <n>)", and any refusal reason on
+    # stderr. Capture both for the ID and pass each on to its own stream unchanged.
+    result = run(cmd)
+    print(result.stdout, end="")
+    print(result.stderr, end="", file=sys.stderr)
+    if result.returncode != 0:
+        raise NoteError(
+            "bkmr add failed (reason above); an image no note references is collected by bkmr "
+            "within a day"
+        )
+    # ponytail: bkmr add has no machine-readable output; this parses its human result line.
+    # Upgrade path: an ID-only or --json output in bkmr.
+    match = re.search(r"^Added bookmark: .* \(ID: (\d+)\)$", result.stderr, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def edit_note(note_id: int | None, db: str | None) -> None:
+    if note_id is None:
+        raise NoteError(
+            "the note is stored, but cannot find the new note's ID in bkmr's output; "
+            "edit it with: bkmr edit <id>"
+        )
+    # Not captured: the editor needs the terminal.
+    if run(bkmr("edit", str(note_id), db=db), capture=False).returncode != 0:
+        raise NoteError(
+            f"note {note_id} is stored, but editing failed: retry with bkmr edit {note_id}"
+        )
+
+
+def note(args: argparse.Namespace) -> None:
+    check_tools()
+    with tempfile.TemporaryDirectory(prefix="bkmr-image-note.") as tmp:
+        work = Path(tmp)
+        png = read_clipboard(work)
+        scale(png, args.half, args.max_width)
+        webp = encode(png, args.colours, work)
+        # OCR before storing: a failure must not leave a blob that no note references. It reads
+        # the compressed image, which proves the stored image is legible.
+        text = ocr(webp)
+        if not text:
+            log.warning("OCR found no text: only title and tags make this note searchable")
+        ref = store(webp, args.db)
+        note_id = add_note(ref, text, args)
+    # After the work dir is gone: editing can take minutes and needs none of it.
+    if args.interactive:
+        edit_note(note_id, args.db)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    setup_logging(args.verbose)
+    if args.edit:
+        return edit_script()
+    try:
+        note(args)
+    except NoteError as error:
+        log.error("bkmr-image-note: %s", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

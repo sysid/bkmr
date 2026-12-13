@@ -77,6 +77,8 @@ bkmr add "# Notes\n## Section 1" docs,_md_ --title "Project Notes"
 # Image note: store a screenshot in the database, reference it from markdown
 ref=$(bkmr blob put shot.webp)
 bkmr add "![screenshot]($ref)" screenshot,_md_ --title "ALB 404"
+# ...or straight from the clipboard, with OCR text (macOS helper in scripts/tools)
+bkmr-image-note 'ALB 404: listener rules evaluate twice' aws,alb
 
 # Import files with frontmatter
 bkmr import-files ~/scripts/ --base-path SCRIPTS_HOME

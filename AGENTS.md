@@ -13,6 +13,7 @@ injection.
 - `make lint` (clippy --fix + cargo fix), `make format` (cargo fmt).
 - `make bump-patch|minor|major` bumps the version AND tags and pushes — never run it unasked.
 - `TESTING.md` is the single source for testing (levels, fixtures, scenario suites, manual editor tests); link to it, don't repeat it.
+- Helper scripts live in `scripts/` (`tools/` for users, `test/` for developers) and follow `scripts/README.md`: shareable (no personal paths or names), one test file per tool, `make test-scripts`.
 
 ## Architectural Invariants
 - **Layered dependency direction**: Domain has zero external deps; Application depends only on Domain traits; Infrastructure implements Domain traits; CLI and LSP depend on Application services. Never invert these arrows.

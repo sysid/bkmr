@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+################################################################################
+# bkmr-render [-h] [-v] [-e] <id>
+#
+# Shows a bkmr bookmark's content as rendered markdown in the browser. Meant for
+# _mem_ agent memories: `bkmr open` on a _mem_ bookmark prints raw text to stdout,
+# which is a documented agent interface and must stay that way, so human-friendly
+# rendering lives out here instead of in bkmr.
+#
+# Reads the content with `bkmr show --json`, never `bkmr open`: open runs the
+# bookmark's action (a _shell_ id would execute its script). The content goes to
+# a temp .md file and `bkmr open --file` renders it with bkmr's own markdown view.
+#
+# Requires: bkmr, jq.
+#
+# ponytail: the temp dir is left behind on purpose - the browser loads the page
+# after we return, so deleting it races the browser; the OS cleans $TMPDIR.
+################################################################################
+
+set -Eeuo pipefail
+
+err() { printf '%s\n' "$*" >&2; }
+
+usage() {
+    cat <<'USAGE'
+bkmr-render [-h] [-v] [-e] <id>
+  Show a bookmark's content (e.g. a _mem_ memory) as rendered markdown in the browser.
+  -h   Show this help and exit.
+  -v   Trace the script on stderr (set -x).
+  -e   Open this script in $EDITOR and exit.
+  id   bookmark id, e.g. 3608
+Never runs the bookmark's action (safe on _shell_ ids); counts as one access, like bkmr show.
+USAGE
+}
+
+while getopts ":hve" opt; do
+    case "$opt" in
+        h) usage; exit 0 ;;
+        v) set -x ;;
+        # Unquoted: EDITOR may carry flags ("code -w"). An empty EDITOR counts as unset.
+        e) exec ${EDITOR:-vi} "${BASH_SOURCE[0]}" ;;
+        \?) err "invalid option: -$OPTARG"; usage >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+(($# == 1)) || { usage >&2; exit 2; }
+id="$1"
+[[ "$id" =~ ^[0-9]+$ ]] || { err "id must be a single number: $id"; usage >&2; exit 2; }
+
+json="$(bkmr show "$id" --json 2>/dev/null)" || { err "bkmr show failed for id $id"; exit 1; }
+# bkmr show exits 0 with [] for an unknown id
+[[ "$(jq length <<<"$json")" == 1 ]] || { err "bookmark not found: $id"; exit 1; }
+
+dir="$(mktemp -d)"
+file="$dir/bkmr-$id.md"
+jq -r '.[0].url' <<<"$json" > "$file"
+
+bkmr open --file "$file"

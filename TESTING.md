@@ -23,6 +23,7 @@ procedures. Other documents link here instead of repeating commands.
 | `make test-scenarios` | L2 | builds, seeds `/tmp/bkmr_hsearch_test.db`, runs `scripts/test/hsearch/verify.sh` |
 | `make test-all` | L1 + L2 | both |
 | `make test-env` | L3 | builds, seeds `/tmp/bkmr-dev`, prints editor launch lines |
+| `make test-scripts` | — | tests and lint of the helper scripts in `scripts/` (conventions: `scripts/README.md`) |
 
 ## L1 — Automated tests
 
