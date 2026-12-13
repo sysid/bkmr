@@ -206,6 +206,30 @@ fn given_missing_file_when_blob_put_then_exits_1_naming_it() {
         .stderr(predicate::str::contains("no-such.webp"));
 }
 
+#[test]
+fn given_note_referencing_unstored_image_when_adding_then_exits_1_naming_it_and_the_fix() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let unknown = sha256_hex(b"never stored");
+
+    // Act + Assert
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args([
+            "add",
+            &format!("![x](bkmr-blob:{unknown})"),
+            "blob-test",
+            "-t",
+            "md",
+            "--no-web",
+            "--no-embed",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(&unknown).and(predicate::str::contains("bkmr blob put")));
+}
+
 fn add_note(db: &Path, content: &str, title: &str) {
     cargo_bin_cmd!("bkmr")
         .env("BKMR_DB_URL", db)

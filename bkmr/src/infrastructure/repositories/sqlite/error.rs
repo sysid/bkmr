@@ -34,7 +34,7 @@ pub enum SqliteRepositoryError {
     OperationFailed(String),
 
     /// Content references images that are not stored, by sha
-    #[error("Content references images that are not stored: {}", .0.join(", "))]
+    #[error("Content references images that are not stored: {}; store them first with bkmr blob put", .0.join(", "))]
     MissingBlobs(Vec<String>),
 }
 

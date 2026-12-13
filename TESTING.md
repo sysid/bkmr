@@ -254,6 +254,7 @@ Setup, from the repo root, in one shell. The local build comes first on `PATH`, 
 `BKMR_DB_URL` points at a throwaway database, so your real one is never touched:
 
 ```bash
+set +H    # no history expansion: "![x](…)" below fails as "event not found"; zsh: setopt no_bang_hist
 cargo build --manifest-path bkmr/Cargo.toml
 export PATH="$PWD/bkmr/target/debug:$PATH" T=$(mktemp -d)
 export BKMR_DB_URL="$T/img.db"
