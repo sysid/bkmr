@@ -3580,3 +3580,39 @@ fn given_duplicate_url_when_updating_then_error_line_reads_the_cause_once_with_a
     );
 }
 
+#[test]
+fn given_multiline_content_when_deleting_then_line_shows_title_and_id_only() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("delete.db");
+    create_db_with_one_bookmark(&db);
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args([
+            "add",
+            "line one\nline two",
+            "notes",
+            "--title",
+            "Multi",
+            "--no-web",
+            "--no-embed",
+        ])
+        .assert()
+        .success();
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["delete", "--yes", "2"])
+        .output()
+        .expect("run bkmr delete");
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.starts_with("Deleting: Multi (ID 2)\n"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("line two"), "stderr: {stderr}");
+}

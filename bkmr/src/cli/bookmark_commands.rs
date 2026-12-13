@@ -429,7 +429,7 @@ pub fn delete(cli: Cli, bookmark_service: Arc<dyn BookmarkService>) -> CliResult
                 }
             };
             if let Some(bookmark) = bookmark {
-                eprintln!("Deleting: {} ({})", bookmark.title, bookmark.url);
+                eprintln!("Deleting: {} (ID {})", bookmark.title, id);
 
                 if yes || confirm("Confirm delete?") {
                     match bookmark_service.delete_bookmark(id) {
