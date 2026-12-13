@@ -90,7 +90,7 @@ fn main() {
 
     // Execute CLI command with services
     if let Err(e) = bkmr::cli::execute_command_with_services(cli, service_container, &settings) {
-        print_error(&format!("Error: Command execution failed: {}", e), no_color);
+        print_error(&format!("Error: {}", e), no_color);
         std::process::exit(e.exit_code());
     }
 }

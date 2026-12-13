@@ -3320,3 +3320,126 @@ fn given_limit_when_shell_stubs_then_limit_counts_only_shell_bookmarks() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+// Error messages: each layer wraps the error of the layer below, but only the innermost one
+// says what went wrong. The wrappers must not add their names to the printed message.
+
+#[test]
+fn given_duplicate_url_when_adding_then_error_is_only_the_cause() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("errors.db");
+    create_db_with_one_bookmark(&db);
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args([
+            "add",
+            "https://example.com",
+            "dup",
+            "--no-web",
+            "--no-embed",
+        ])
+        .output()
+        .expect("run bkmr add");
+
+    // Assert
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Error: Bookmark already exists: Id 1: https://example.com\n"
+    );
+}
+
+#[test]
+fn given_two_system_tags_when_adding_then_domain_error_names_no_layers() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("errors.db");
+    create_db_with_one_bookmark(&db);
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["add", "echo hi", "_snip_,_shell_", "--no-web", "--no-embed"])
+        .output()
+        .expect("run bkmr add");
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.starts_with("Error: "), "stderr: {stderr}");
+    assert!(
+        stderr.contains("at most one system tag"),
+        "stderr: {stderr}"
+    );
+    for layer in [
+        "Command execution failed",
+        "Application error",
+        "Domain error",
+    ] {
+        assert!(!stderr.contains(layer), "names layer {layer:?}: {stderr}");
+    }
+}
+
+#[test]
+fn given_duplicate_url_when_updating_then_error_names_no_application_or_domain_layer() {
+    // Arrange: a second bookmark, to be given the first one's URL
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("errors.db");
+    create_db_with_one_bookmark(&db);
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args([
+            "add",
+            "https://other.example",
+            "t",
+            "--no-web",
+            "--no-embed",
+        ])
+        .assert()
+        .success();
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["update", "--url", "https://example.com", "2"])
+        .output()
+        .expect("run bkmr update");
+
+    // Assert
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("UNIQUE constraint failed"),
+        "stderr: {stderr}"
+    );
+    for layer in ["Application error", "Domain error"] {
+        assert!(!stderr.contains(layer), "names layer {layer:?}: {stderr}");
+    }
+}
+
+#[test]
+fn given_unknown_id_when_updating_then_summary_is_not_labelled_command_failed() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("errors.db");
+    create_db_with_one_bookmark(&db);
+
+    // Act
+    let output = cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["update", "--title", "x", "99"])
+        .output()
+        .expect("run bkmr update");
+
+    // Assert
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .ends_with("\nError: Failed to update bookmarks with IDs: [99]\n"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
