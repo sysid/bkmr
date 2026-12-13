@@ -30,6 +30,7 @@ injection.
 ## Gotchas
 - File-import content is stored in the `url` column, not `description`.
 - Embeddings live in the sqlite-vec `vec_bookmarks` virtual table, NOT `bookmarks.embedding`. Regenerate with `bkmr backfill --force`; remove stale vectors without re-embedding with `bkmr backfill --prune`.
+- `build.rs` links clang's compiler-rt into macOS builds with the static onnxruntime (default features). Its CoreML provider needs `___isPlatformVersionAtLeast`, which LTO strips from std, so without it `cargo build --release` fails to link while debug builds and `system-ort` (Homebrew) builds work.
 - Two SQLite connections hit the same file: a Diesel r2d2 pool (CRUD) and one mutex-guarded rusqlite connection (sqlite-vec). WAL is set once in `init_pool()`; `busy_timeout` is per-connection. Keep pragmas consistent when adding connections.
 - DB-independent commands (`--generate-config`, `completion`, `create-db`) are routed before `ServiceContainer` creation in `main.rs` and must not require a database.
 - Tag filter flags are easy to misread: `-t` must have ALL, `-T` exclude if has ALL, `-n` must have ANY, `-N` exclude if has ANY.
