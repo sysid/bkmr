@@ -752,7 +752,7 @@ pub fn update(
                 let Some(bookmark) = bookmark_service.get_bookmark(id)? else {
                     return Ok(false);
                 };
-                eprintln!("Updating: {} ({})", bookmark.title, bookmark.url);
+                eprintln!("Updating: {} (ID {})", bookmark.title, id);
 
                 // Handle embedding flag changes
                 if embed || no_embed {
@@ -785,20 +785,25 @@ pub fn update(
                     return Ok(false);
                 };
 
+                // Reported once written: a refused write must not claim a change
+                let mut changes = Vec::new();
                 if let (true, Some(tag_str)) = (force, &tags) {
                     // Replace all tags
                     let parsed_tags = tag_service.parse_tag_string(tag_str)?;
                     let tag_set = parsed_tags.into_iter().collect::<HashSet<_>>();
 
                     latest_bookmark.set_tags(tag_set)?;
-                    eprintln!("Tags replaced: {}", latest_bookmark.formatted_tags());
+                    changes.push(format!(
+                        "Tags replaced: {}",
+                        latest_bookmark.formatted_tags()
+                    ));
                 } else {
                     // Add tags if provided
                     if let Some(tag_str) = &tags {
                         for tag in tag_service.parse_tag_string(tag_str)? {
                             latest_bookmark.add_tag(tag)?;
                         }
-                        eprintln!("Tags added: {}", latest_bookmark.formatted_tags());
+                        changes.push(format!("Tags added: {}", latest_bookmark.formatted_tags()));
                     }
 
                     // Remove tags if provided
@@ -806,22 +811,25 @@ pub fn update(
                         for tag in tag_service.parse_tag_string(tag_str)? {
                             let _ = latest_bookmark.remove_tag(&tag);
                         }
-                        eprintln!("Tags removed: {}", latest_bookmark.formatted_tags());
+                        changes.push(format!(
+                            "Tags removed: {}",
+                            latest_bookmark.formatted_tags()
+                        ));
                     }
                 }
 
                 // Update scalar fields if provided (title, description, url, opener)
                 if let Some(ref t) = title {
                     latest_bookmark.title = t.clone();
-                    eprintln!("Title set to: {}", t);
+                    changes.push(format!("Title set to: {}", t));
                 }
                 if let Some(ref d) = description {
                     latest_bookmark.description = d.clone();
-                    eprintln!("Description set to: {}", d);
+                    changes.push(format!("Description set to: {}", d));
                 }
                 if let Some(ref u) = url {
                     latest_bookmark.url = u.clone();
-                    eprintln!("URL set to: {}", u);
+                    changes.push(format!("URL set to: {}", u));
                 }
                 if let Some(ref opener) = open_with {
                     latest_bookmark.opener = if opener.is_empty() {
@@ -830,12 +838,15 @@ pub fn update(
                         Some(opener.clone())
                     };
                     if opener.is_empty() {
-                        eprintln!("Custom opener cleared");
+                        changes.push("Custom opener cleared".to_string());
                     } else {
-                        eprintln!("Custom opener set to: {}", opener);
+                        changes.push(format!("Custom opener set to: {}", opener));
                     }
                 }
                 bookmark_service.update_bookmark(latest_bookmark, false)?;
+                for change in changes {
+                    eprintln!("{}", change);
+                }
                 Ok(true)
             };
 
