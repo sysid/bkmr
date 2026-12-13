@@ -19,6 +19,29 @@ pub struct Blob {
     pub data: Vec<u8>,
 }
 
+/// Stored images of one MIME type, for `bkmr info`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeCount {
+    pub mime: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// What the `blobs` table holds and what keeps each image there, for `bkmr info`. The three
+/// reference counts add up to the number of stored images.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlobStats {
+    /// Most frequent type first
+    pub per_mime: Vec<MimeCount>,
+    /// Referenced by at least one bookmark
+    pub in_bookmarks: usize,
+    /// Referenced only by saved states, so that undo can bring the image back
+    pub only_in_history: usize,
+    /// Referenced by no row: stored with `blob put` and its note not written yet, or never
+    /// written. Collection removes these a day after they were stored.
+    pub unreferenced: usize,
+}
+
 impl Blob {
     /// The MIME type of an intact blob: its bytes are an accepted image and hash to its sha.
     /// `None` for anything else, so a blob from outside (a backup) is checked before it is stored.

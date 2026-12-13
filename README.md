@@ -165,7 +165,7 @@ bkmr search --fzf
 | `import-files` | Import files/directories with frontmatter parsing |
 | `load-json` | Add bookmarks in bulk from a JSON array; skips entries whose URL/content exists, leaves existing bookmarks as they are |
 | `tags` | View tag taxonomy with usage counts |
-| `info` | Show configuration, database path, embedding status |
+| `info` | Show configuration, database path, embedding, history and image status |
 | `create-db` | Initialize a bookmark database |
 | `backfill` | Generate missing embeddings; `--force`: recompute all; `--prune`: remove vectors of non-embeddable bookmarks; `--clear`: delete all embeddings and content hashes, without re-embedding |
 | `blob` | Images for markdown notes: `put <file\|->` stores one and prints its reference `bkmr-blob:<sha256>`, `get` writes it back; PNG, JPEG, GIF, WebP up to `[blobs] max_size` |

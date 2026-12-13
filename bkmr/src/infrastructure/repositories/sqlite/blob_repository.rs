@@ -2,7 +2,7 @@
 //! The `blobs` table. The same struct as the bookmark repository, so that reference checks and
 //! collection can run inside the transactions that write bookmarks and history.
 
-use crate::domain::blob::{blob_refs, sha256_hex, Blob};
+use crate::domain::blob::{blob_refs, sha256_hex, Blob, BlobStats, MimeCount};
 use crate::domain::error::DomainResult;
 use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::infrastructure::repositories::sqlite::error::{SqliteRepositoryError, SqliteResult};
@@ -79,6 +79,71 @@ pub(super) fn collect_unreferenced(
     .bind::<diesel::sql_types::Text, _>(released)
     .bind::<diesel::sql_types::Text, _>(UNUSED_GRACE)
     .execute(conn)
+}
+
+#[derive(QueryableByName)]
+struct MimeRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    mime: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    count: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    bytes: i64,
+}
+
+#[derive(QueryableByName)]
+struct ReferenceCounts {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    in_bookmarks: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    only_in_history: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    unreferenced: i64,
+}
+
+impl SqliteBookmarkRepository {
+    /// Stored images by type and by what keeps them, for `bkmr info`. A reference is found the
+    /// way `collect_unreferenced` finds it, so the counts say what collection would keep.
+    ///
+    /// ponytail: the same O(blobs × rows) text scan as collection.
+    pub fn blob_stats(&self) -> DomainResult<BlobStats> {
+        let mut conn = self.get_connection()?;
+
+        let per_mime = diesel::sql_query(
+            "SELECT mime, COUNT(*) AS count, SUM(length(data)) AS bytes
+             FROM blobs GROUP BY mime ORDER BY count DESC, mime",
+        )
+        .load::<MimeRow>(&mut conn)
+        .map_err(SqliteRepositoryError::DatabaseError)?
+        .into_iter()
+        .map(|row| MimeCount {
+            mime: row.mime,
+            count: row.count as usize,
+            bytes: row.bytes as u64,
+        })
+        .collect();
+
+        // TOTAL, not SUM: it gives 0 rather than NULL for an empty table
+        let refs = diesel::sql_query(
+            "SELECT CAST(TOTAL(in_bookmarks) AS INTEGER) AS in_bookmarks,
+                    CAST(TOTAL(NOT in_bookmarks AND in_history) AS INTEGER) AS only_in_history,
+                    CAST(TOTAL(NOT in_bookmarks AND NOT in_history) AS INTEGER) AS unreferenced
+             FROM (SELECT EXISTS (SELECT 1 FROM bookmarks
+                                  WHERE instr(URL, blobs.sha256) > 0) AS in_bookmarks,
+                          EXISTS (SELECT 1 FROM bookmark_history
+                                  WHERE instr(URL, blobs.sha256) > 0) AS in_history
+                   FROM blobs)",
+        )
+        .get_result::<ReferenceCounts>(&mut conn)
+        .map_err(SqliteRepositoryError::DatabaseError)?;
+
+        Ok(BlobStats {
+            per_mime,
+            in_bookmarks: refs.in_bookmarks as usize,
+            only_in_history: refs.only_in_history as usize,
+            unreferenced: refs.unreferenced as usize,
+        })
+    }
 }
 
 impl BlobRepository for SqliteBookmarkRepository {
@@ -330,6 +395,101 @@ mod tests {
             "got {err:?}"
         );
         assert!(repo.get_by_id(id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn given_no_images_when_blob_stats_then_everything_is_zero() -> DomainResult<()> {
+        let repo = setup_test_db();
+
+        assert_eq!(repo.blob_stats()?, BlobStats::default());
+        Ok(())
+    }
+
+    #[test]
+    fn given_images_of_two_types_when_blob_stats_then_counts_and_sizes_them_per_type(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let webp_a = b"RIFF\x24\0\0\0WEBPVP8L a".to_vec();
+        let webp_b = b"RIFF\x24\0\0\0WEBPVP8L bb".to_vec();
+        let png = b"\x89PNG\r\n\x1a\n png".to_vec();
+        for (data, mime) in [
+            (&webp_a, "image/webp"),
+            (&webp_b, "image/webp"),
+            (&png, "image/png"),
+        ] {
+            repo.put(data, mime)?;
+        }
+
+        let stats = repo.blob_stats()?;
+
+        assert_eq!(
+            stats.per_mime,
+            vec![
+                MimeCount {
+                    mime: "image/webp".to_string(),
+                    count: 2,
+                    bytes: (webp_a.len() + webp_b.len()) as u64,
+                },
+                MimeCount {
+                    mime: "image/png".to_string(),
+                    count: 1,
+                    bytes: png.len() as u64,
+                },
+            ],
+            "most frequent type first"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn given_images_kept_by_a_note_by_history_and_by_nothing_when_blob_stats_then_tells_them_apart(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let in_note = repo.put(b"RIFF\x24\0\0\0WEBPVP8L in note", "image/webp")?;
+        let in_history = repo.put(b"RIFF\x24\0\0\0WEBPVP8L in history", "image/webp")?;
+        repo.put(b"RIFF\x24\0\0\0WEBPVP8L put only", "image/webp")?;
+        let mut kept = note(&format!("![a](bkmr-blob:{in_note})"));
+        repo.add(&mut kept)?;
+        // The edit drops the image from the note, its saved state still has it
+        let mut edited = note(&format!("![b](bkmr-blob:{in_history})"));
+        repo.add(&mut edited)?;
+        edited.url = "image removed".to_string();
+        repo.update(&edited)?;
+
+        let stats = repo.blob_stats()?;
+
+        assert_eq!(
+            (
+                stats.in_bookmarks,
+                stats.only_in_history,
+                stats.unreferenced
+            ),
+            (1, 1, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn given_image_in_a_note_and_its_history_when_blob_stats_then_counts_it_as_in_bookmarks(
+    ) -> DomainResult<()> {
+        let repo = setup_test_db();
+        let sha = repo.put(WEBP, "image/webp")?;
+        let mut bookmark = note(&format!("![a](bkmr-blob:{sha})"));
+        repo.add(&mut bookmark)?;
+        bookmark.url = format!("{}\nmore text", bookmark.url);
+        repo.update(&bookmark)?;
+
+        let stats = repo.blob_stats()?;
+
+        assert_eq!(
+            (
+                stats.in_bookmarks,
+                stats.only_in_history,
+                stats.unreferenced
+            ),
+            (1, 0, 0)
+        );
         Ok(())
     }
 }

@@ -14,6 +14,7 @@ use crate::cli::error::{CliError, CliResult};
 use crate::cli::history_diff::{render_patch, BookmarkState};
 use crate::cli::process::edit_bookmarks;
 use crate::config::get_config_file_path;
+use crate::domain::blob::{blob_refs, BlobStats};
 use crate::domain::bookmark::Bookmark;
 use crate::domain::embedding_policy::EmbeddingPolicy;
 use crate::domain::error_context::CliErrorContext;
@@ -1365,6 +1366,19 @@ pub fn info(cli: Cli, services: &ServiceContainer, settings: &Settings) -> CliRe
         println!("\nHistory:");
         println!("  {}", format_history_summary(&history));
 
+        let bookmarks_with_images = bookmarks
+            .iter()
+            .filter(|b| !blob_refs(&b.url).is_empty())
+            .count();
+        println!("\nImages:");
+        for line in format_image_summary(
+            &repository.blob_stats()?,
+            bookmarks_with_images,
+            settings.blobs.max_size,
+        ) {
+            println!("  {line}");
+        }
+
         // Per type: counts, embedding policy and history retention side by side
         let per_type = PerType::from_fn(|bookmark_type| {
             bookmarks
@@ -1484,6 +1498,41 @@ fn format_history_summary(counts: &HistoryCounts) -> String {
             "Saved states: {total}, of which {states} belong to {bookmarks} deleted bookmarks"
         ),
     }
+}
+
+/// Lines of the Images section of `bkmr info`. `max_size` is the configured limit for new images.
+fn format_image_summary(
+    stats: &BlobStats,
+    bookmarks_with_images: usize,
+    max_size: u64,
+) -> Vec<String> {
+    let count: usize = stats.per_mime.iter().map(|m| m.count).sum();
+    let bytes: u64 = stats.per_mime.iter().map(|m| m.bytes).sum();
+    let limit = format!(
+        "at most {} each ([blobs] max_size)",
+        format_file_size(max_size)
+    );
+    let mut lines = Vec::new();
+    if count == 0 {
+        lines.push(format!("Stored: 0, {limit}"));
+    } else {
+        lines.push(format!(
+            "Stored: {count} ({}), {limit}",
+            format_file_size(bytes)
+        ));
+        let types: Vec<String> = stats
+            .per_mime
+            .iter()
+            .map(|m| format!("{} {} ({})", m.mime, m.count, format_file_size(m.bytes)))
+            .collect();
+        lines.push(format!("Types: {}", types.join(", ")));
+        lines.push(format!(
+            "Referenced by bookmarks: {}, only by saved states: {}, by nothing yet: {}",
+            stats.in_bookmarks, stats.only_in_history, stats.unreferenced
+        ));
+    }
+    lines.push(format!("Bookmarks with images: {bookmarks_with_images}"));
+    lines
 }
 
 /// Pre-fills the database with a variety of demo entries to showcase bkmr's features
@@ -1761,6 +1810,7 @@ pub fn import_files(cli: Cli, services: &ServiceContainer, settings: &Settings) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::blob::MimeCount;
     use crate::util::testing::{init_test_env, setup_test_db, EnvGuard};
 
     #[test]
@@ -1868,6 +1918,48 @@ mod tests {
         };
 
         assert_eq!(format_history_summary(&counts), "Saved states: 0");
+    }
+
+    #[test]
+    fn given_images_when_formatting_image_summary_then_shows_sizes_types_and_what_keeps_them() {
+        let stats = BlobStats {
+            per_mime: vec![
+                MimeCount {
+                    mime: "image/webp".to_string(),
+                    count: 2,
+                    bytes: 2048,
+                },
+                MimeCount {
+                    mime: "image/png".to_string(),
+                    count: 1,
+                    bytes: 512,
+                },
+            ],
+            in_bookmarks: 1,
+            only_in_history: 1,
+            unreferenced: 1,
+        };
+
+        assert_eq!(
+            format_image_summary(&stats, 1, 65536),
+            [
+                "Stored: 3 (2.5 KB), at most 64.0 KB each ([blobs] max_size)",
+                "Types: image/webp 2 (2.0 KB), image/png 1 (512 B)",
+                "Referenced by bookmarks: 1, only by saved states: 1, by nothing yet: 1",
+                "Bookmarks with images: 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn given_no_images_when_formatting_image_summary_then_shows_count_and_limit_only() {
+        assert_eq!(
+            format_image_summary(&BlobStats::default(), 0, 131072),
+            [
+                "Stored: 0, at most 128.0 KB each ([blobs] max_size)",
+                "Bookmarks with images: 0",
+            ]
+        );
     }
 
     #[test]
