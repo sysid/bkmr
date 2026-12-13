@@ -1,4 +1,5 @@
 // bkmr/src/domain/bookmark.rs
+use crate::domain::blob::strip_blob_refs;
 use crate::domain::error::{DomainError, DomainResult};
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
@@ -251,7 +252,8 @@ impl Bookmark {
             // URI bookmarks and unknown types: url is a link, description has the content
             &self.description
         };
-        build_embedding_content(&self.tags, &self.title, content)
+        // A blob reference is a 64-hex sha: noise to the model, in any type of bookmark
+        build_embedding_content(&self.tags, &self.title, &strip_blob_refs(content))
     }
 
     /// Check if the bookmark matches all given tags
@@ -615,6 +617,33 @@ mod tests {
             "should embed url (the shell script)"
         );
         assert!(content.contains("Greeting Script"), "should embed title");
+    }
+
+    #[test]
+    fn given_markdown_with_image_reference_when_get_embedding_content_then_omits_the_reference() {
+        let _ = init_test_env();
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut tags = HashSet::new();
+        tags.insert(Tag::new("aws").unwrap());
+        tags.insert(Tag::new("_md_").unwrap());
+
+        let url = format!("Listener rules run twice\n\n![screenshot](bkmr-blob:{sha})");
+        let bookmark = Bookmark::new(url.as_str(), "ALB 404", "", tags).unwrap();
+
+        let content = bookmark.get_content_for_embedding();
+        assert!(
+            !content.contains("bkmr-blob:"),
+            "should NOT embed the reference"
+        );
+        assert!(!content.contains(sha), "should NOT embed the sha");
+        assert!(
+            content.contains("Listener rules run twice"),
+            "should embed the prose"
+        );
+        assert!(
+            content.contains("![screenshot]"),
+            "should embed the alt text"
+        );
     }
 
     #[test]

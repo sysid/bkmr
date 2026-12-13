@@ -48,6 +48,10 @@ pub enum DomainError {
     #[error("Deserialization error: {0}")]
     DeserializationError(String),
 
+    /// Content references images that are not stored, by sha
+    #[error("Content references images that are not stored: {}; store them first with bkmr blob put", .0.join(", "))]
+    MissingBlobs(Vec<String>),
+
     #[error("{0}")]
     Other(String),
 }
@@ -95,6 +99,9 @@ impl DomainError {
             DomainError::RepositoryError(err) => {
                 DomainError::RepositoryError(RepositoryError::context(err, context))
             }
+            // Kept as is, context dropped: callers match the variant to explain where the images
+            // went, and the message already names every missing sha
+            err @ DomainError::MissingBlobs(_) => err,
             // Add more specific handling for other error types as needed
             err => DomainError::Other(format!("{}: {}", context.into(), err)),
         }
@@ -148,6 +155,17 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "performing hybrid search on bookmarks: Query error: fts5: syntax error near \"+\""
+        );
+    }
+
+    #[test]
+    fn given_missing_blobs_with_context_when_wrapped_then_keeps_the_variant_and_the_shas() {
+        let error = DomainError::MissingBlobs(vec!["ab12".to_string()])
+            .context("updating bookmark with ID 5");
+
+        assert!(
+            matches!(error, DomainError::MissingBlobs(ref shas) if shas == &vec!["ab12".to_string()]),
+            "expected MissingBlobs([ab12]), got {error:?}"
         );
     }
 

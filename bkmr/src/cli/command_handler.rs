@@ -3,11 +3,13 @@ use crate::cli::display::{lookup_embedded_ids, show_bookmarks, DisplayBookmark, 
 use crate::cli::error::{CliError, CliResult};
 use crate::cli::fzf::fzf_process;
 use crate::cli::process::execute_bookmark_default_action;
+use crate::domain::blob::blob_refs;
 use crate::domain::bookmark::Bookmark;
+use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::domain::repositories::query::{BookmarkQuery, SortCriteria, SortDirection, SortField};
 use crate::domain::system_tag::SystemTag;
 use crate::infrastructure::di::ServiceContainer;
-use crate::infrastructure::json::{write_bookmarks_as_json, JsonBookmarkView};
+use crate::infrastructure::json::{write_bookmarks_as_json, JsonBlob, JsonBookmarkView};
 use crate::util::argument_processor::ArgumentProcessor;
 use crate::util::helper::create_shell_function_name;
 use crossterm::style::Stylize;
@@ -152,6 +154,7 @@ impl SearchCommandHandler {
         bookmarks: &[Bookmark],
         is_fuzzy: bool,
         is_json: bool,
+        blobs: bool,
         fzf_style: Option<String>,
         fields: &[DisplayField],
         non_interactive: bool,
@@ -171,8 +174,13 @@ impl SearchCommandHandler {
             }
             (_, true) => {
                 let embedded_ids = lookup_embedded_ids(&*self.services.bookmark_service);
-                let json_views =
+                let mut json_views =
                     JsonBookmarkView::from_domain_collection(bookmarks, embedded_ids.as_ref());
+                if blobs {
+                    for (view, bookmark) in json_views.iter_mut().zip(bookmarks) {
+                        view.blobs = Some(self.referenced_blobs(bookmark)?);
+                    }
+                }
                 write_bookmarks_as_json(&json_views)?;
             }
             _ => {
@@ -180,6 +188,24 @@ impl SearchCommandHandler {
             }
         }
         Ok(())
+    }
+
+    /// The images `bookmark`'s content references, for a backup. One that is not stored (database
+    /// edited outside bkmr) is left out with a warning: the rest of the backup is still worth
+    /// having, and restoring that bookmark later fails naming the sha.
+    fn referenced_blobs(&self, bookmark: &Bookmark) -> CliResult<Vec<JsonBlob>> {
+        let mut blobs = Vec::new();
+        for sha in blob_refs(&bookmark.url) {
+            match self.services.bookmark_repository.get(&sha)? {
+                Some(blob) => blobs.push(JsonBlob::from(&blob)),
+                None => eprintln!(
+                    "Warning: bookmark {} references image {sha}, which is not stored; the backup \
+                     does not carry it",
+                    bookmark.id.unwrap_or(0)
+                ),
+            }
+        }
+        Ok(blobs)
     }
 
     /// Display search results in normal mode
@@ -243,6 +269,7 @@ impl SearchCommandHandler {
             non_interactive,
             fzf,
             is_json,
+            blobs,
             limit,
             interpolate,
             shell_stubs,
@@ -288,6 +315,7 @@ impl SearchCommandHandler {
                 &bookmarks,
                 fzf.is_fuzzy,
                 is_json,
+                blobs,
                 fzf.fzf_style,
                 &fields,
                 non_interactive,

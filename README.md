@@ -74,6 +74,10 @@ bkmr add "#!/bin/bash\necho 'Hello'" utils,_shell_ --title "Greeting"
 # Render markdown in browser with TOC
 bkmr add "# Notes\n## Section 1" docs,_md_ --title "Project Notes"
 
+# Image note: store a screenshot in the database, reference it from markdown
+ref=$(bkmr blob put shot.webp)
+bkmr add "![screenshot]($ref)" screenshot,_md_ --title "ALB 404"
+
 # Import files with frontmatter
 bkmr import-files ~/scripts/ --base-path SCRIPTS_HOME
 
@@ -164,6 +168,7 @@ bkmr search --fzf
 | `info` | Show configuration, database path, embedding status |
 | `create-db` | Initialize a bookmark database |
 | `backfill` | Generate missing embeddings; `--force`: recompute all; `--prune`: remove vectors of non-embeddable bookmarks; `--clear`: delete all embeddings and content hashes, without re-embedding |
+| `blob` | Images for markdown notes: `put <file\|->` stores one and prints its reference `bkmr-blob:<sha256>`, `get` writes it back; PNG, JPEG, GIF, WebP up to `[blobs] max_size` |
 | `skill install` | Install the bkmr-memory agent skill into an agent's skills directory |
 | `lsp` | Start LSP server for editor snippet completion |
 | `completion` | Generate shell completions (bash, zsh, fish, nushell) |
@@ -173,10 +178,10 @@ bkmr search --fzf
 
 ### Backup and Restore
 
-A backup is the JSON export of `search`. `restore --from` brings back every bookmark that changed or was deleted since, whatever its type, under its own ID:
+A backup is the JSON export of `search`; `--blobs` adds the images of markdown notes. `restore --from` brings back every bookmark that changed or was deleted since, whatever its type, under its own ID:
 
 ```bash
-bkmr search --json > ~/backup/bkmr.json            # write a backup
+bkmr search --json --blobs > ~/backup/bkmr.json    # write a backup, images included
 bkmr restore --from ~/backup/bkmr.json             # show the plan, then [y]es [n]o [s]elect [d]iff
 bkmr restore --from ~/backup/bkmr.json --ids 12,40 # only these bookmarks
 bkmr restore --from ~/backup/bkmr.json --dry-run   # unified diffs, nothing written

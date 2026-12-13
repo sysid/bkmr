@@ -37,15 +37,16 @@ Infrastructure → Domain → Application → CLI / LSP → exit code
 ## Exit codes
 
 Exit codes are a contract for scripts. `CliError::exit_code()` maps errors to codes, and
-`bkmr/tests/test_main.rs` tests them (`skill install`: `bkmr/tests/test_skill.rs`). `bkmr --help` repeats
-the table, and `delete`, `restore`, `backfill`, `import-files` and `skill install` list their codes in
+`bkmr/tests/test_main.rs` tests them (`skill install`: `bkmr/tests/test_skill.rs`; `blob`:
+`bkmr/tests/test_blob.rs`). `bkmr --help` repeats the table, and `delete`, `restore`, `backfill`,
+`import-files`, `skill install`, `blob put` and `blob get` list their codes in
 their own help; keep `bkmr/src/cli/args.rs` in sync when a
 code changes.
 
 | Code | Constant | Meaning | Examples |
 |---|---|---|---|
 | 0 | `SUCCESS` | Success | |
-| 1 | `FAILURE` | Valid invocation, but the operation failed | missing database, unknown bookmark ID in `add --clone`, `delete`, `update`, `edit`, `show`, `open` or `verify` (the other IDs are still processed), failed `delete`, a vector `backfill` could not create, `delete --force` with another process reading, missing import path, `restore --from --ids` naming a bookmark that is not restorable |
+| 1 | `FAILURE` | Valid invocation, but the operation failed | missing database, unknown bookmark ID in `add --clone`, `delete`, `update`, `edit`, `show`, `open` or `verify` (the other IDs are still processed), failed `delete`, a vector `backfill` could not create, `delete --force` with another process reading, missing import path, `restore --from --ids` naming a bookmark that is not restorable, `blob put` of a file that is not a PNG/JPEG/GIF/WebP image, is over `[blobs] max_size` or cannot be read, `blob get` of a sha that is not stored |
 | 64 | `USAGE` | Fix the invocation or config | unknown flag, no arguments, non-numeric ID, unsupported shell, invalid config file, `restore --from --ids` with an ID that is not in the backup |
 | 65 | `DUP` | Duplicate name | `import-files` without `--update`, `skill install` onto an existing skill without `--force` |
 | 130 | `CANCEL` | User declined a confirmation | `backfill --clear` (also with no input on stdin), `delete` (also with no input on stdin; `--yes` skips the prompt, except with `--force`), `restore --from` (also picker cancelled or no input on stdin; `--yes` skips the prompt) |

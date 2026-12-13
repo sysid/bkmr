@@ -112,6 +112,29 @@ pub struct HistoryOpts {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+// Like HistoryOpts: a mistyped key would silently keep the default limit
+#[serde(deny_unknown_fields)]
+pub struct BlobOpts {
+    /// Largest image `bkmr blob put` accepts, in bytes. New images only: stored ones stay, and a
+    /// restore from backup is not limited.
+    #[serde(default = "default_blob_max_size")]
+    pub max_size: u64,
+}
+
+/// 64 KiB: a readable, dense screenshot as lossless WebP measures 45–55 KB
+fn default_blob_max_size() -> u64 {
+    65536
+}
+
+impl Default for BlobOpts {
+    fn default() -> Self {
+        Self {
+            max_size: default_blob_max_size(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Settings {
     /// Path to the SQLite database file
     #[serde(default = "default_db_path")]
@@ -136,6 +159,10 @@ pub struct Settings {
     /// History options
     #[serde(default)]
     pub history: HistoryOpts,
+
+    /// Image storage options
+    #[serde(default)]
+    pub blobs: BlobOpts,
 
     /// Tracks configuration source (not serialized)
     #[serde(skip)]
@@ -193,6 +220,7 @@ impl Default for Settings {
             base_paths: HashMap::new(),
             embeddings: EmbeddingOpts::default(),
             history: HistoryOpts::default(),
+            blobs: BlobOpts::default(),
             config_source: ConfigSource::Default,
             no_color: false,
         }
@@ -526,6 +554,42 @@ mod tests {
     }
 
     #[test]
+    fn given_no_blobs_section_when_parsing_config_then_limits_images_to_64_kib() {
+        let settings: Settings = toml::from_str("[embeddings]\nmodel = \"BGEM3\"\n").unwrap();
+
+        assert_eq!(settings.blobs.max_size, 65536);
+    }
+
+    #[test]
+    fn given_explicit_blob_limit_when_parsing_config_then_uses_it() {
+        let settings: Settings = toml::from_str("[blobs]\nmax_size = 131072\n").unwrap();
+
+        assert_eq!(settings.blobs.max_size, 131072);
+    }
+
+    #[test]
+    fn given_mistyped_blobs_key_when_parsing_config_then_fails() {
+        // Ignored, it would keep the default limit the user meant to change
+        let result = toml::from_str::<Settings>("[blobs]\nmax_sise = 131072\n");
+
+        assert!(result.unwrap_err().to_string().contains("max_sise"));
+    }
+
+    #[test]
+    fn given_documented_default_config_when_parsing_then_limits_images_to_64_kib() {
+        let settings: Settings = toml::from_str(include_str!("default_config.toml")).unwrap();
+
+        assert_eq!(settings.blobs.max_size, 65536);
+    }
+
+    #[test]
+    fn given_generated_default_config_when_parsing_then_limits_images_to_64_kib() {
+        let settings: Settings = toml::from_str(&generate_default_config()).unwrap();
+
+        assert_eq!(settings.blobs.max_size, 65536);
+    }
+
+    #[test]
     fn given_invalid_config_file_when_load_settings_then_returns_error_naming_file() {
         // Arrange
         let _guard = EnvGuard::new();
@@ -743,6 +807,7 @@ mod tests {
             base_paths: HashMap::new(),
             embeddings: EmbeddingOpts::default(),
             history: HistoryOpts::default(),
+            blobs: BlobOpts::default(),
             config_source: ConfigSource::ConfigFile,
             no_color: false,
         };
