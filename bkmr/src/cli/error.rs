@@ -7,7 +7,8 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum CliError {
-    #[error("Command failed: {0}")]
+    // Its messages are complete sentences; a "Command failed:" label would only repeat them
+    #[error("{0}")]
     CommandFailed(String),
 
     #[error("Invalid input: {0}")]
@@ -31,7 +32,8 @@ pub enum CliError {
     #[error("Network error: {0}")]
     Network(String),
 
-    #[error("Application error: {0}")]
+    // Transparent: the wrapped error says what went wrong; a layer name tells the user nothing
+    #[error(transparent)]
     Application(#[from] ApplicationError),
 
     #[error("IO error: {0}")]

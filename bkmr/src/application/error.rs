@@ -4,7 +4,8 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum ApplicationError {
-    #[error("Domain error: {0}")]
+    // Transparent: the wrapped error says what went wrong; a layer name tells the user nothing
+    #[error(transparent)]
     Domain(#[from] DomainError),
 
     #[error("Bookmark not found with ID {0}")]
