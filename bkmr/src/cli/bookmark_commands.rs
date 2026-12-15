@@ -14,12 +14,14 @@ use crate::cli::error::{CliError, CliResult};
 use crate::cli::history_diff::{render_patch, BookmarkState};
 use crate::cli::process::edit_bookmarks;
 use crate::config::get_config_file_path;
+use crate::domain::blob::{blob_refs, BlobStats};
 use crate::domain::bookmark::Bookmark;
 use crate::domain::embedding_policy::EmbeddingPolicy;
 use crate::domain::error_context::CliErrorContext;
 use crate::domain::history::{HistoryChange, HistoryCounts, HistoryEntry};
 use crate::domain::history_retention::HistoryRetention;
 use crate::domain::per_type::PerType;
+use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::domain::repositories::repository::BookmarkRepository;
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
@@ -56,7 +58,13 @@ pub fn format_action_description(base_description: &str, opener: Option<&String>
     }
 }
 
-#[instrument(skip(cli, bookmark_service, action_service, interpolation_service))]
+#[instrument(skip(
+    cli,
+    bookmark_service,
+    action_service,
+    interpolation_service,
+    blob_repository
+))]
 pub fn open(
     cli: Cli,
     bookmark_service: Arc<dyn BookmarkService>,
@@ -64,6 +72,7 @@ pub fn open(
     interpolation_service: Arc<
         dyn crate::application::services::interpolation_service::InterpolationService,
     >,
+    blob_repository: Arc<dyn BlobRepository>,
 ) -> CliResult<()> {
     if let Commands::Open {
         ids,
@@ -75,7 +84,8 @@ pub fn open(
     {
         if file {
             // Handle direct file viewing
-            handle_file_viewing(&ids).cli_context("handling direct file viewing")?;
+            handle_file_viewing(&ids, blob_repository)
+                .cli_context("handling direct file viewing")?;
         } else {
             // Handle bookmark opening (existing logic)
 
@@ -121,7 +131,7 @@ pub fn open(
 }
 
 /// Handle direct file viewing by creating a temporary bookmark and using existing markdown functionality
-fn handle_file_viewing(file_path: &str) -> CliResult<()> {
+fn handle_file_viewing(file_path: &str, blob_repository: Arc<dyn BlobRepository>) -> CliResult<()> {
     use crate::domain::action::BookmarkAction;
     use std::collections::HashSet;
 
@@ -143,7 +153,7 @@ fn handle_file_viewing(file_path: &str) -> CliResult<()> {
     eprintln!("Rendering file: {}", filename);
 
     // The markdown action already reads file paths given in the url field
-    let markdown_action = MarkdownAction::new();
+    let markdown_action = MarkdownAction::new(blob_repository);
 
     // Create a minimal bookmark structure - the MarkdownAction already handles file paths in url field
     let mut tags = HashSet::new();
@@ -429,7 +439,7 @@ pub fn delete(cli: Cli, bookmark_service: Arc<dyn BookmarkService>) -> CliResult
                 }
             };
             if let Some(bookmark) = bookmark {
-                eprintln!("Deleting: {} ({})", bookmark.title, bookmark.url);
+                eprintln!("Deleting: {} (ID {})", bookmark.title, id);
 
                 if yes || confirm("Confirm delete?") {
                     match bookmark_service.delete_bookmark(id) {
@@ -752,7 +762,7 @@ pub fn update(
                 let Some(bookmark) = bookmark_service.get_bookmark(id)? else {
                     return Ok(false);
                 };
-                eprintln!("Updating: {} ({})", bookmark.title, bookmark.url);
+                eprintln!("Updating: {} (ID {})", bookmark.title, id);
 
                 // Handle embedding flag changes
                 if embed || no_embed {
@@ -785,20 +795,25 @@ pub fn update(
                     return Ok(false);
                 };
 
+                // Reported once written: a refused write must not claim a change
+                let mut changes = Vec::new();
                 if let (true, Some(tag_str)) = (force, &tags) {
                     // Replace all tags
                     let parsed_tags = tag_service.parse_tag_string(tag_str)?;
                     let tag_set = parsed_tags.into_iter().collect::<HashSet<_>>();
 
                     latest_bookmark.set_tags(tag_set)?;
-                    eprintln!("Tags replaced: {}", latest_bookmark.formatted_tags());
+                    changes.push(format!(
+                        "Tags replaced: {}",
+                        latest_bookmark.formatted_tags()
+                    ));
                 } else {
                     // Add tags if provided
                     if let Some(tag_str) = &tags {
                         for tag in tag_service.parse_tag_string(tag_str)? {
                             latest_bookmark.add_tag(tag)?;
                         }
-                        eprintln!("Tags added: {}", latest_bookmark.formatted_tags());
+                        changes.push(format!("Tags added: {}", latest_bookmark.formatted_tags()));
                     }
 
                     // Remove tags if provided
@@ -806,22 +821,25 @@ pub fn update(
                         for tag in tag_service.parse_tag_string(tag_str)? {
                             let _ = latest_bookmark.remove_tag(&tag);
                         }
-                        eprintln!("Tags removed: {}", latest_bookmark.formatted_tags());
+                        changes.push(format!(
+                            "Tags removed: {}",
+                            latest_bookmark.formatted_tags()
+                        ));
                     }
                 }
 
                 // Update scalar fields if provided (title, description, url, opener)
                 if let Some(ref t) = title {
                     latest_bookmark.title = t.clone();
-                    eprintln!("Title set to: {}", t);
+                    changes.push(format!("Title set to: {}", t));
                 }
                 if let Some(ref d) = description {
                     latest_bookmark.description = d.clone();
-                    eprintln!("Description set to: {}", d);
+                    changes.push(format!("Description set to: {}", d));
                 }
                 if let Some(ref u) = url {
                     latest_bookmark.url = u.clone();
-                    eprintln!("URL set to: {}", u);
+                    changes.push(format!("URL set to: {}", u));
                 }
                 if let Some(ref opener) = open_with {
                     latest_bookmark.opener = if opener.is_empty() {
@@ -830,12 +848,15 @@ pub fn update(
                         Some(opener.clone())
                     };
                     if opener.is_empty() {
-                        eprintln!("Custom opener cleared");
+                        changes.push("Custom opener cleared".to_string());
                     } else {
-                        eprintln!("Custom opener set to: {}", opener);
+                        changes.push(format!("Custom opener set to: {}", opener));
                     }
                 }
                 bookmark_service.update_bookmark(latest_bookmark, false)?;
+                for change in changes {
+                    eprintln!("{}", change);
+                }
                 Ok(true)
             };
 
@@ -1345,6 +1366,19 @@ pub fn info(cli: Cli, services: &ServiceContainer, settings: &Settings) -> CliRe
         println!("\nHistory:");
         println!("  {}", format_history_summary(&history));
 
+        let bookmarks_with_images = bookmarks
+            .iter()
+            .filter(|b| !blob_refs(&b.url).is_empty())
+            .count();
+        println!("\nImages:");
+        for line in format_image_summary(
+            &repository.blob_stats()?,
+            bookmarks_with_images,
+            settings.blobs.max_size,
+        ) {
+            println!("  {line}");
+        }
+
         // Per type: counts, embedding policy and history retention side by side
         let per_type = PerType::from_fn(|bookmark_type| {
             bookmarks
@@ -1464,6 +1498,41 @@ fn format_history_summary(counts: &HistoryCounts) -> String {
             "Saved states: {total}, of which {states} belong to {bookmarks} deleted bookmarks"
         ),
     }
+}
+
+/// Lines of the Images section of `bkmr info`. `max_size` is the configured limit for new images.
+fn format_image_summary(
+    stats: &BlobStats,
+    bookmarks_with_images: usize,
+    max_size: u64,
+) -> Vec<String> {
+    let count: usize = stats.per_mime.iter().map(|m| m.count).sum();
+    let bytes: u64 = stats.per_mime.iter().map(|m| m.bytes).sum();
+    let limit = format!(
+        "at most {} each ([blobs] max_size)",
+        format_file_size(max_size)
+    );
+    let mut lines = Vec::new();
+    if count == 0 {
+        lines.push(format!("Stored: 0, {limit}"));
+    } else {
+        lines.push(format!(
+            "Stored: {count} ({}), {limit}",
+            format_file_size(bytes)
+        ));
+        let types: Vec<String> = stats
+            .per_mime
+            .iter()
+            .map(|m| format!("{} {} ({})", m.mime, m.count, format_file_size(m.bytes)))
+            .collect();
+        lines.push(format!("Types: {}", types.join(", ")));
+        lines.push(format!(
+            "Referenced by bookmarks: {}, only by saved states: {}, by nothing yet: {}",
+            stats.in_bookmarks, stats.only_in_history, stats.unreferenced
+        ));
+    }
+    lines.push(format!("Bookmarks with images: {bookmarks_with_images}"));
+    lines
 }
 
 /// Pre-fills the database with a variety of demo entries to showcase bkmr's features
@@ -1741,6 +1810,7 @@ pub fn import_files(cli: Cli, services: &ServiceContainer, settings: &Settings) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::blob::MimeCount;
     use crate::util::testing::{init_test_env, setup_test_db, EnvGuard};
 
     #[test]
@@ -1848,6 +1918,48 @@ mod tests {
         };
 
         assert_eq!(format_history_summary(&counts), "Saved states: 0");
+    }
+
+    #[test]
+    fn given_images_when_formatting_image_summary_then_shows_sizes_types_and_what_keeps_them() {
+        let stats = BlobStats {
+            per_mime: vec![
+                MimeCount {
+                    mime: "image/webp".to_string(),
+                    count: 2,
+                    bytes: 2048,
+                },
+                MimeCount {
+                    mime: "image/png".to_string(),
+                    count: 1,
+                    bytes: 512,
+                },
+            ],
+            in_bookmarks: 1,
+            only_in_history: 1,
+            unreferenced: 1,
+        };
+
+        assert_eq!(
+            format_image_summary(&stats, 1, 65536),
+            [
+                "Stored: 3 (2.5 KB), at most 64.0 KB each ([blobs] max_size)",
+                "Types: image/webp 2 (2.0 KB), image/png 1 (512 B)",
+                "Referenced by bookmarks: 1, only by saved states: 1, by nothing yet: 1",
+                "Bookmarks with images: 1",
+            ]
+        );
+    }
+
+    #[test]
+    fn given_no_images_when_formatting_image_summary_then_shows_count_and_limit_only() {
+        assert_eq!(
+            format_image_summary(&BlobStats::default(), 0, 131072),
+            [
+                "Stored: 0, at most 128.0 KB each ([blobs] max_size)",
+                "Bookmarks with images: 0",
+            ]
+        );
     }
 
     #[test]

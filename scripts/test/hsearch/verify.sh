@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Quick automated verification of hsearch functionality.
 # Run after scripts/test/hsearch/setup.sh.
 #   BKMR_BIN  binary to use (default: repo debug build)

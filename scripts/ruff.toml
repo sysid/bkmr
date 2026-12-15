@@ -1,0 +1,7 @@
+# Lint settings for every Python script in scripts/: explicit, so `make lint` gives the same
+# result on every machine, whatever global ruff config it has.
+line-length = 100
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PLW1510"]

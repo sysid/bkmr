@@ -1,5 +1,6 @@
 pub mod action;
 pub mod action_resolver;
+pub mod blob;
 pub mod bookmark;
 pub mod embedding;
 pub mod embedding_policy;

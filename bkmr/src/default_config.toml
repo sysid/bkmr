@@ -62,3 +62,9 @@ _shell_ = 10
 _md_ = 10
 _env_ = 10
 _mem_ = 10
+
+# Images stored with `bkmr blob put` and referenced from notes as bkmr-blob:<sha256>
+[blobs]
+# Largest image accepted, in bytes. Applies to new images only: stored ones stay, and a restore
+# from backup accepts larger ones.
+max_size = 65536

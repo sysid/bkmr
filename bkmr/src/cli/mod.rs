@@ -1,11 +1,12 @@
 // bkmr/src/cli/mod.rs
-use crate::cli::args::{Cli, Commands};
+use crate::cli::args::{BlobCommands, Cli, Commands};
 use crate::cli::error::CliResult;
 use crate::config::Settings;
 use crate::infrastructure::di::ServiceContainer;
 
 pub mod args;
 pub mod backup_restore;
+pub mod blob_commands;
 pub mod bookmark_commands;
 pub mod command_handler;
 pub mod completion;
@@ -37,6 +38,7 @@ pub fn execute_command_with_services(
             services.bookmark_service.clone(),
             services.action_service.clone(),
             services.interpolation_service.clone(),
+            services.bookmark_repository.clone(),
         ),
         Some(Commands::Add { .. }) => bookmark_commands::add(
             cli,
@@ -76,6 +78,12 @@ pub fn execute_command_with_services(
         }
         Some(Commands::Info { .. }) => bookmark_commands::info(cli, &services, settings),
         Some(Commands::Lsp { no_interpolation }) => handle_lsp(&services, no_interpolation),
+        Some(Commands::Blob { command }) => match command {
+            BlobCommands::Put { source } => {
+                blob_commands::put(&source, services.blob_service.clone())
+            }
+            BlobCommands::Get { sha } => blob_commands::get(&sha, services.blob_service.clone()),
+        },
         // main.rs handles these before any database is opened; reaching here is a dispatch bug.
         Some(Commands::CreateDb { .. } | Commands::Completion { .. } | Commands::Skill { .. }) => {
             Err(error::CliError::CommandFailed(

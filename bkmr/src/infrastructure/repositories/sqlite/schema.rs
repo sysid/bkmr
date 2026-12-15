@@ -51,3 +51,12 @@ diesel::table! {
         last_update_ts -> Timestamp,
     }
 }
+
+diesel::table! {
+    blobs (sha256) {
+        sha256 -> Text,
+        mime -> Text,
+        data -> Binary,
+        created_at -> Timestamp,
+    }
+}

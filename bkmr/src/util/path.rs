@@ -59,6 +59,8 @@ pub fn is_file_path(content: &str) -> bool {
         || trimmed.starts_with('-')
         || trimmed.starts_with('*')
         || trimmed.starts_with('>')
+        || trimmed.starts_with("![")
+        || trimmed.starts_with('[')
     {
         return false;
     }
@@ -182,6 +184,15 @@ mod tests {
         assert!(!is_file_path("$E = mc^2$ is famous\n\nMore text"));
         assert!(!is_file_path("/etc/hosts maps names\nto addresses"));
         assert!(!is_file_path("~/notes:\n- one\n- two"));
+    }
+
+    #[test]
+    fn given_one_line_markdown_image_or_link_when_is_file_path_then_false() {
+        // A note that is only an image: no spaces, a dot and slashes, like a path
+        assert!(!is_file_path(
+            "![screenshot](/Users/me/.config/bkmr/img/2c4aa1b6.webp)"
+        ));
+        assert!(!is_file_path("[notes](/home/me/notes.md)"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ injection.
 - `make lint` (clippy --fix + cargo fix), `make format` (cargo fmt).
 - `make bump-patch|minor|major` bumps the version AND tags and pushes — never run it unasked.
 - `TESTING.md` is the single source for testing (levels, fixtures, scenario suites, manual editor tests); link to it, don't repeat it.
+- Helper scripts live in `scripts/` (`tools/` for users, `test/` for developers) and follow `scripts/README.md`: shareable (no personal paths or names), one test file per tool, `make test-scripts`.
 
 ## Architectural Invariants
 - **Layered dependency direction**: Domain has zero external deps; Application depends only on Domain traits; Infrastructure implements Domain traits; CLI and LSP depend on Application services. Never invert these arrows.
@@ -29,6 +30,7 @@ injection.
 ## Gotchas
 - File-import content is stored in the `url` column, not `description`.
 - Embeddings live in the sqlite-vec `vec_bookmarks` virtual table, NOT `bookmarks.embedding`. Regenerate with `bkmr backfill --force`; remove stale vectors without re-embedding with `bkmr backfill --prune`.
+- `build.rs` links clang's compiler-rt into macOS builds with the static onnxruntime (default features). Its CoreML provider needs `___isPlatformVersionAtLeast`, which LTO strips from std, so without it `cargo build --release` fails to link while debug builds and `system-ort` (Homebrew) builds work.
 - Two SQLite connections hit the same file: a Diesel r2d2 pool (CRUD) and one mutex-guarded rusqlite connection (sqlite-vec). WAL is set once in `init_pool()`; `busy_timeout` is per-connection. Keep pragmas consistent when adding connections.
 - DB-independent commands (`--generate-config`, `completion`, `create-db`) are routed before `ServiceContainer` creation in `main.rs` and must not require a database.
 - Tag filter flags are easy to misread: `-t` must have ALL, `-T` exclude if has ALL, `-n` must have ANY, `-N` exclude if has ANY.
@@ -36,6 +38,7 @@ injection.
 - Bookmark IDs are never given out twice (`AUTOINCREMENT`), because `bookmark_history` refers to them. `restore` of a deleted memory inserts it again under its old ID, the only write with an explicit ID.
 - Only `mark_verified` sets `verified_at`: `DbBookmarkChanges` and `NewBookmark` leave it out on purpose, so no update or import can claim a check. The trigger `bookmarks_verified_au` clears it when `URL` or `metadata` (title) changes, so a stamp always refers to the current text; tag and description writes keep it. A restored deleted memory has no stamp, and its age counts from the restore, because `created_ts` starts anew.
 - Plain single-statement writes (`update`, `record_access`, `mark_verified`) honour `busy_timeout`. Use `immediate_transaction` as soon as a write runs inside a transaction: a deferred one holds the read snapshot left by connecting the FTS5 vtab and fails at once with `database is locked`.
+- Images (`blobs` table) are referenced from content as `bkmr-blob:<sha256>`, only in the `URL` column. `SqliteBookmarkRepository` checks the references on every content write (`add`, `update`, `reinsert`) and deletes unreferenced blobs in the same transaction wherever a bookmark or saved state is removed. Services only check up front where a command writes many bookmarks (`import-files`, `load-json`, `restore --from`), so it fails before the first write. Saved states keep their images alive, so undo works. Collection deletes at once what the removed rows referenced; a blob no row has referenced yet (`blob put` before its note) survives a day (`created_at`). Stored file-backed `_md_` bookmarks do not resolve references, since only the `URL` column keeps a blob alive; `open --file` (a bookmark without ID, never stored) does.
 - A purge must end in `BookmarkRepository::scrub`, which is safe to rerun: deleted text stays in FTS segments, freed pages and the WAL until then.
 - Migration `2026-11-07-100000_add_bookmark_history` recreates `bookmarks_fts` with `id UNINDEXED`. A numeric full-text query no longer matches a bookmark ID; an indexed `id` left stale entries that made such a search fail with "database disk image is malformed".
 - Exit codes are a tested contract: `CliError::exit_code()` decides them, and `ERROR_HANDLING.md` has the table. Use `InvalidInput` only for errors the user fixes by changing arguments.

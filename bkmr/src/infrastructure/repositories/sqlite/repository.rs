@@ -19,6 +19,9 @@ use crate::domain::repositories::repository::BookmarkRepository;
 use crate::domain::search::RankedResult;
 use crate::domain::system_tag::SystemTag;
 use crate::domain::tag::Tag;
+use crate::infrastructure::repositories::sqlite::blob_repository::{
+    check_references, collect_unreferenced,
+};
 use crate::infrastructure::repositories::sqlite::model::DbHistoryEntry;
 use crate::infrastructure::repositories::sqlite::model::{
     DbBookmark, DbBookmarkChanges, IdResult, NewBookmark, TagsFrequency,
@@ -27,6 +30,13 @@ use crate::infrastructure::repositories::sqlite::schema::bookmark_history;
 use crate::infrastructure::repositories::sqlite::schema::bookmarks::dsl;
 use diesel::connection::SimpleConnection;
 use diesel::QueryableByName;
+
+/// The content (`URL` column) of a row a `DELETE … RETURNING` removed
+#[derive(Debug, QueryableByName)]
+struct RemovedContent {
+    #[diesel(sql_type = Text)]
+    content: String,
+}
 
 /// Result row of PRAGMA wal_checkpoint. Only the first column matters here.
 #[derive(Debug, QueryableByName)]
@@ -93,12 +103,13 @@ impl SqliteBookmarkRepository {
     /// type before and after it, so a change of type, maybe by mistake, keeps the states it takes
     /// to undo it; the next change applies the new type's limit. After a delete it is the type the
     /// bookmark had. Every repository write whose history trigger saves a state (update, delete)
-    /// calls it in the same transaction; trim_all_history covers everything else.
+    /// calls it in the same transaction; trim_all_history covers everything else. Returns the
+    /// content of the removed states, for `collect_unreferenced`.
     fn trim_history(
         &self,
         conn: &mut SqliteConnection,
         bookmark_id: i32,
-    ) -> diesel::QueryResult<usize> {
+    ) -> diesel::QueryResult<Vec<String>> {
         let Some(newest_tags) = bookmark_history::table
             .filter(bookmark_history::bookmark_id.eq(bookmark_id))
             .order(bookmark_history::history_id.desc())
@@ -106,7 +117,7 @@ impl SqliteBookmarkRepository {
             .first::<String>(conn)
             .optional()?
         else {
-            return Ok(0); // No history
+            return Ok(Vec::new()); // No history
         };
         let current_tags = dsl::bookmarks
             .filter(dsl::id.eq(bookmark_id))
@@ -150,9 +161,15 @@ impl SqliteBookmarkRepository {
 
         let removed = conn
             .immediate_transaction::<usize, diesel::result::Error, _>(|conn| {
-                candidates
-                    .iter()
-                    .try_fold(0, |sum, id| Ok(sum + self.trim_history(conn, *id)?))
+                let mut removed_content = Vec::new();
+                for id in &candidates {
+                    removed_content.extend(self.trim_history(conn, *id)?);
+                }
+                // Once for all bookmarks, and only if a saved state went
+                if !removed_content.is_empty() {
+                    collect_unreferenced(conn, &removed_content)?;
+                }
+                Ok(removed_content.len())
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
         debug!(removed, "Trimmed history to the configured limits");
@@ -193,23 +210,25 @@ impl SqliteBookmarkRepository {
         })
     }
 
-    /// Keep only the newest `keep` saved states of a bookmark.
+    /// Keep only the newest `keep` saved states of a bookmark. Returns the content of the others.
     fn prune_history(
         conn: &mut SqliteConnection,
         bookmark_id: i32,
         keep: u32,
-    ) -> diesel::QueryResult<usize> {
+    ) -> diesel::QueryResult<Vec<String>> {
         // LIMIT 0 keeps nothing, so a limit of 0 needs no special case
-        sql_query(
+        let removed = sql_query(
             "DELETE FROM bookmark_history
              WHERE bookmark_id = ?1
                AND history_id NOT IN (SELECT history_id FROM bookmark_history
                                       WHERE bookmark_id = ?1
-                                      ORDER BY history_id DESC LIMIT ?2)",
+                                      ORDER BY history_id DESC LIMIT ?2)
+             RETURNING URL AS content",
         )
         .bind::<Integer, _>(bookmark_id)
         .bind::<diesel::sql_types::BigInt, _>(i64::from(keep))
-        .execute(conn)
+        .load::<RemovedContent>(conn)?;
+        Ok(removed.into_iter().map(|row| row.content).collect())
     }
 
     fn newest_history_id(
@@ -614,7 +633,8 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         // Immediate, not deferred: preparing the insert connects the FTS5 vtab behind its trigger,
         // which leaves a read transaction open. SQLite fails the later upgrade to a write at once
         // with SQLITE_BUSY, without calling the busy handler, so busy_timeout would not apply.
-        conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
+        conn.immediate_transaction::<_, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
             let db_bookmark = Self::to_new_bookmark(bookmark);
             debug!("Inserting bookmark: {}", db_bookmark);
 
@@ -624,7 +644,7 @@ impl BookmarkRepository for SqliteBookmarkRepository {
                 .execute(conn)?;
 
             if result == 0 {
-                return Err(diesel::result::Error::NotFound);
+                return Err(diesel::result::Error::NotFound.into());
             }
 
             // Get the inserted ID
@@ -635,8 +655,7 @@ impl BookmarkRepository for SqliteBookmarkRepository {
             bookmark.set_id(id);
 
             Ok(())
-        })
-        .map_err(SqliteRepositoryError::DatabaseError)?;
+        })?;
 
         Ok(())
     }
@@ -657,34 +676,37 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         // One transaction, so that the state the trigger saves and the trim commit together.
         // Immediate for the same reason as in add: a deferred transaction that reads first cannot
         // wait for another writer and fails with "database is locked".
-        let result = conn
-            .immediate_transaction::<usize, diesel::result::Error, _>(|conn| {
-                // Keep tags stored in another form ('' or unsorted, from an older bkmr or another
-                // tool) when they are the same tags: rewriting them would read as a change to the
-                // history trigger.
-                let stored_tags = dsl::bookmarks
-                    .filter(dsl::id.eq(id))
-                    .select(dsl::tags)
-                    .first::<String>(conn)
-                    .optional()?;
-                if let Some(stored) = stored_tags {
-                    if Tag::parse_tags(&stored).is_ok_and(|tags| tags == bookmark.tags) {
-                        changes.tags = stored;
-                    }
+        let result = conn.immediate_transaction::<usize, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
+            // Keep tags stored in another form ('' or unsorted, from an older bkmr or another
+            // tool) when they are the same tags: rewriting them would read as a change to the
+            // history trigger.
+            let stored_tags = dsl::bookmarks
+                .filter(dsl::id.eq(id))
+                .select(dsl::tags)
+                .first::<String>(conn)
+                .optional()?;
+            if let Some(stored) = stored_tags {
+                if Tag::parse_tags(&stored).is_ok_and(|tags| tags == bookmark.tags) {
+                    changes.tags = stored;
                 }
+            }
 
-                // The trigger saves a state only when something it tracks changed; trim only then.
-                // A save of an unchanged bookmark (mtime, hash, embedding, verify) stays cheap.
-                let newest_before = Self::newest_history_id(conn, id)?;
-                let result = diesel::update(dsl::bookmarks.filter(dsl::id.eq(id)))
-                    .set(&changes)
-                    .execute(conn)?;
-                if result > 0 && Self::newest_history_id(conn, id)? != newest_before {
-                    self.trim_history(conn, id)?;
+            // The trigger saves a state only when something it tracks changed; trim only then.
+            // A save of an unchanged bookmark (mtime, hash, embedding, verify) stays cheap.
+            let newest_before = Self::newest_history_id(conn, id)?;
+            let result = diesel::update(dsl::bookmarks.filter(dsl::id.eq(id)))
+                .set(&changes)
+                .execute(conn)?;
+            if result > 0 && Self::newest_history_id(conn, id)? != newest_before {
+                let removed_content = self.trim_history(conn, id)?;
+                if !removed_content.is_empty() {
+                    // A saved state went, maybe the last one that showed an image
+                    collect_unreferenced(conn, &removed_content)?;
                 }
-                Ok(result)
-            })
-            .map_err(SqliteRepositoryError::DatabaseError)?;
+            }
+            Ok(result)
+        })?;
 
         if result == 0 {
             return Err(SqliteRepositoryError::BookmarkNotFound(id).into());
@@ -736,11 +758,18 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         // Immediate for the same reason as in add: the delete trigger connects the FTS5 vtab
         let deleted = conn
             .immediate_transaction::<bool, diesel::result::Error, _>(|conn| {
-                if diesel::delete(dsl::bookmarks.filter(dsl::id.eq(id))).execute(conn)? == 0 {
+                let Some(content) = diesel::delete(dsl::bookmarks.filter(dsl::id.eq(id)))
+                    .returning(dsl::URL)
+                    .get_result::<String>(conn)
+                    .optional()?
+                else {
                     return Ok(false); // No bookmark to delete
-                }
+                };
                 // The deleted state, now the newest saved one, decides the limit
-                self.trim_history(conn, id)?;
+                let mut removed_content = self.trim_history(conn, id)?;
+                removed_content.push(content);
+                // Always: a bookmark went, and with it maybe the last reference to an image
+                collect_unreferenced(conn, &removed_content)?;
                 Ok(true)
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
@@ -758,13 +787,22 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         let removed = conn
             .immediate_transaction::<usize, diesel::result::Error, _>(|conn| {
                 // In this order: deleting the bookmark fires the trigger that writes history
-                let bookmarks =
-                    diesel::delete(dsl::bookmarks.filter(dsl::id.eq(id))).execute(conn)?;
-                let history = diesel::delete(
-                    bookmark_history::table.filter(bookmark_history::bookmark_id.eq(id)),
-                )
-                .execute(conn)?;
-                Ok(bookmarks + history)
+                let mut removed_content: Vec<String> =
+                    diesel::delete(dsl::bookmarks.filter(dsl::id.eq(id)))
+                        .returning(dsl::URL)
+                        .load(conn)?;
+                removed_content.extend(
+                    diesel::delete(
+                        bookmark_history::table.filter(bookmark_history::bookmark_id.eq(id)),
+                    )
+                    .returning(bookmark_history::URL)
+                    .load::<String>(conn)?,
+                );
+                if !removed_content.is_empty() {
+                    // Its images go too, unless another bookmark or saved state shows them
+                    collect_unreferenced(conn, &removed_content)?;
+                }
+                Ok(removed_content.len())
             })
             .map_err(SqliteRepositoryError::DatabaseError)?;
 
@@ -811,12 +849,12 @@ impl BookmarkRepository for SqliteBookmarkRepository {
         let mut conn = self.get_connection()?;
 
         // Immediate for the same reason as in add: the insert trigger connects the FTS5 vtab
-        conn.immediate_transaction::<_, diesel::result::Error, _>(|conn| {
-            diesel::insert_into(dsl::bookmarks)
+        conn.immediate_transaction::<_, SqliteRepositoryError, _>(|conn| {
+            check_references(conn, &bookmark.url)?;
+            Ok(diesel::insert_into(dsl::bookmarks)
                 .values((dsl::id.eq(id), Self::to_new_bookmark(bookmark)))
-                .execute(conn)
-        })
-        .map_err(SqliteRepositoryError::DatabaseError)?;
+                .execute(conn)?)
+        })?;
 
         Ok(())
     }
@@ -3243,6 +3281,262 @@ mod tests {
 
         assert!(result?);
         assert!(repo.get_by_id(id)?.is_none());
+        Ok(())
+    }
+
+    // Collection of unreferenced blobs: one test per row of the lifecycle table in
+    // thoughts/designs/2026-12-12-image-blobs.md, plus orphans and the bytes in the file.
+
+    /// The marker makes the bytes findable in the database files
+    const COLLECT_IMAGE: &[u8] = b"RIFF\x24\0\0\0WEBPVP8L blobmarkerqzxjvkwpqh";
+    const COLLECT_MARKER: &str = "blobmarkerqzxjvkwpqh";
+
+    fn collect_repo(
+        dir: &tempfile::TempDir,
+        markdown_keep: u32,
+    ) -> Result<SqliteBookmarkRepository, DomainError> {
+        let db_path = dir.path().join("bkmr.db");
+        Ok(
+            SqliteBookmarkRepository::from_url(db_path.to_str().unwrap())?.with_history_retention(
+                HistoryRetention {
+                    markdown: markdown_keep,
+                    ..HistoryRetention::default()
+                },
+            ),
+        )
+    }
+
+    fn image_note(
+        repo: &SqliteBookmarkRepository,
+        sha: &str,
+        title: &str,
+    ) -> Result<Bookmark, DomainError> {
+        // The title in the content too: two notes cannot have the same content (URL is unique)
+        let content = format!("{title}\n![s](bkmr-blob:{sha})");
+        let mut note = create_test_bookmark(title, &content, vec!["_md_"])?;
+        repo.add(&mut note)?;
+        Ok(note)
+    }
+
+    fn is_stored(repo: &SqliteBookmarkRepository, sha: &str) -> bool {
+        use crate::domain::repositories::blob_repository::BlobRepository;
+        repo.get(sha).unwrap().is_some()
+    }
+
+    fn put_image(repo: &SqliteBookmarkRepository) -> String {
+        use crate::domain::repositories::blob_repository::BlobRepository;
+        repo.put(COLLECT_IMAGE, "image/webp").unwrap()
+    }
+
+    #[test]
+    fn given_deleted_note_with_saved_state_when_collecting_then_keeps_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+
+        repo.delete(note.id.unwrap())?;
+
+        assert!(is_stored(&repo, &sha), "the delete can still be undone");
+        Ok(())
+    }
+
+    #[test]
+    fn given_no_saved_states_when_note_deleted_then_collects_its_blob() -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 0)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+
+        repo.delete(note.id.unwrap())?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_edit_removing_image_with_saved_state_when_collecting_then_keeps_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+
+        assert!(is_stored(&repo, &sha), "the edit can still be undone");
+        Ok(())
+    }
+
+    #[test]
+    fn given_no_saved_states_when_edit_removes_image_then_collects_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 0)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_history_trimmed_past_last_reference_when_updating_then_collects_its_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 1)?;
+        let sha = put_image(&repo);
+        let mut note = image_note(&repo, &sha, "note")?;
+        note.url = "no image any more".to_string();
+        repo.update(&note)?;
+        assert!(
+            is_stored(&repo, &sha),
+            "the one saved state still has the image"
+        );
+
+        note.url = "still no image".to_string();
+        repo.update(&note)?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_lowered_retention_when_trimming_all_history_then_collects_the_blob(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+        repo.delete(note.id.unwrap())?;
+        assert!(is_stored(&repo, &sha));
+        drop(repo);
+
+        let lowered = collect_repo(&dir, 0)?;
+        lowered.trim_all_history()?;
+
+        assert!(!is_stored(&lowered, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_blob_shared_by_two_notes_when_one_is_purged_then_keeps_it() -> Result<(), DomainError>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let sha = put_image(&repo);
+        let first = image_note(&repo, &sha, "first")?;
+        image_note(&repo, &sha, "second")?;
+
+        repo.purge(first.id.unwrap())?;
+
+        assert!(is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    fn age_blob(repo: &SqliteBookmarkRepository, sha: &str) {
+        let mut conn = repo.get_connection().unwrap();
+        sql_query("UPDATE blobs SET created_at = datetime('now', '-2 days') WHERE sha256 = ?1")
+            .bind::<Text, _>(sha)
+            .execute(&mut conn)
+            .unwrap();
+    }
+
+    #[test]
+    fn given_day_old_blob_no_note_references_when_another_bookmark_is_deleted_then_collects_it(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        // A put whose add failed or never happened, two days ago
+        let sha = put_image(&repo);
+        age_blob(&repo, &sha);
+        let mut other = create_test_bookmark("other", "https://example.com", vec!["plain"])?;
+        repo.add(&mut other)?;
+
+        repo.delete(other.id.unwrap())?;
+
+        assert!(!is_stored(&repo, &sha));
+        Ok(())
+    }
+
+    #[test]
+    fn given_fresh_blob_no_note_references_yet_when_another_bookmark_is_deleted_then_keeps_it(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        // `bkmr blob put` done, the note that will show it not yet written
+        let sha = put_image(&repo);
+        let mut other = create_test_bookmark("other", "https://example.com", vec!["plain"])?;
+        repo.add(&mut other)?;
+
+        repo.delete(other.id.unwrap())?;
+
+        assert!(is_stored(&repo, &sha), "the pending add can still use it");
+        Ok(())
+    }
+
+    #[test]
+    fn given_fresh_blob_no_note_references_yet_when_an_update_trims_history_then_keeps_it(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 0)?;
+        let mut other = create_test_bookmark("other", "first text", vec!["_md_"])?;
+        repo.add(&mut other)?;
+        let sha = put_image(&repo);
+
+        // Retention 0: the update saves a state and trims it at once
+        other.url = "second text".to_string();
+        repo.update(&other)?;
+
+        assert!(is_stored(&repo, &sha), "the pending add can still use it");
+        Ok(())
+    }
+
+    #[test]
+    fn given_fresh_blob_no_note_references_yet_when_another_note_is_purged_then_keeps_it(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        use crate::domain::repositories::blob_repository::BlobRepository;
+        let repo = collect_repo(&dir, 10)?;
+        let pending = repo
+            .put(b"RIFF\x24\0\0\0WEBPVP8L pending image", "image/webp")
+            .unwrap();
+        let purged_sha = put_image(&repo);
+        let note = image_note(&repo, &purged_sha, "note")?;
+
+        repo.purge(note.id.unwrap())?;
+
+        assert!(
+            !is_stored(&repo, &purged_sha),
+            "the purged note's image goes"
+        );
+        assert!(
+            is_stored(&repo, &pending),
+            "the pending add can still use it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn given_purged_note_when_scrubbed_then_its_image_bytes_are_gone_from_the_database_files(
+    ) -> Result<(), DomainError> {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = collect_repo(&dir, 10)?;
+        let db_path = dir.path().join("bkmr.db");
+        let sha = put_image(&repo);
+        let note = image_note(&repo, &sha, "note")?;
+        assert!(database_files_contain(&db_path, COLLECT_MARKER));
+
+        repo.purge(note.id.unwrap())?;
+        repo.scrub()?;
+
+        assert!(!is_stored(&repo, &sha));
+        assert!(!database_files_contain(&db_path, COLLECT_MARKER));
         Ok(())
     }
 }

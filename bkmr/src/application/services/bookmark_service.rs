@@ -1,5 +1,6 @@
 // src/application/services/bookmark_service.rs
 use crate::application::error::ApplicationResult;
+use crate::domain::blob::Blob;
 use crate::domain::bookmark::Bookmark;
 use crate::domain::history::HistoryEntry;
 use crate::domain::repositories::query::{BookmarkQuery, SortDirection};
@@ -43,6 +44,12 @@ pub enum BackupRestoreState {
     Unchanged,
     /// Not from a bkmr export, so nothing ties it to a bookmark
     NoId,
+    /// Its content references images that are neither stored nor carried intact by the backup.
+    /// `damaged`: the backup carries some of them, but their bytes do not match their sha.
+    MissingBlobs {
+        shas: Vec<String>,
+        damaged: bool,
+    },
 }
 
 /// One entry of a backup with what restoring it would do
@@ -52,6 +59,8 @@ pub struct BackupRestoreItem {
     /// The title in the backup
     pub title: String,
     pub state: BackupRestoreState,
+    /// Images the backup carries for the restored content, stored before the bookmark is written
+    pub blobs: Vec<Blob>,
 }
 
 impl BackupRestoreItem {

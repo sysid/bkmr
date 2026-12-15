@@ -32,6 +32,10 @@ pub enum SqliteRepositoryError {
 
     #[error("{0}")]
     OperationFailed(String),
+
+    /// Content references images that are not stored, by sha
+    #[error("Content references images that are not stored: {}; store them first with bkmr blob put", .0.join(", "))]
+    MissingBlobs(Vec<String>),
 }
 
 pub type SqliteResult<T> = Result<T, SqliteRepositoryError>;
@@ -69,9 +73,9 @@ impl From<SqliteRepositoryError> for RepositoryError {
                     RepositoryError::NotFound("Resource not found".to_string())
                 }
                 DieselError::DatabaseError(_, info) => {
-                    RepositoryError::Database(format!("Database error: {}", info.message()))
+                    RepositoryError::Database(info.message().to_string())
                 }
-                _ => RepositoryError::Database(format!("Database error: {}", diesel_err)),
+                _ => RepositoryError::Database(diesel_err.to_string()),
             },
             SqliteRepositoryError::ConnectionError(e) => {
                 RepositoryError::Connection(format!("Database connection error: {}", e))
@@ -90,6 +94,7 @@ impl From<SqliteRepositoryError> for RepositoryError {
                 RepositoryError::Other(format!("Migration error: {}", e))
             }
             SqliteRepositoryError::OperationFailed(e) => RepositoryError::Other(e),
+            err @ SqliteRepositoryError::MissingBlobs(_) => RepositoryError::Other(err.to_string()),
         }
     }
 }
@@ -97,6 +102,31 @@ impl From<SqliteRepositoryError> for RepositoryError {
 // Simplified conversion from SqliteRepositoryError to DomainError
 impl From<SqliteRepositoryError> for DomainError {
     fn from(err: SqliteRepositoryError) -> Self {
-        DomainError::RepositoryError(err.into())
+        match err {
+            // Its own variant: callers name the missing images or explain where they went
+            SqliteRepositoryError::MissingBlobs(shas) => DomainError::MissingBlobs(shas),
+            err => DomainError::RepositoryError(err.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diesel::result::DatabaseErrorKind;
+
+    #[test]
+    fn given_refused_write_with_context_when_displayed_then_database_label_appears_once() {
+        let refused = SqliteRepositoryError::DatabaseError(DieselError::DatabaseError(
+            DatabaseErrorKind::UniqueViolation,
+            Box::new("UNIQUE constraint failed: bookmarks.URL".to_string()),
+        ));
+
+        let error = DomainError::from(refused).context("updating bookmark with ID 2");
+
+        assert_eq!(
+            error.to_string(),
+            "Database error: updating bookmark with ID 2: UNIQUE constraint failed: bookmarks.URL"
+        );
     }
 }

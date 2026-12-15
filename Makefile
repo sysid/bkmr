@@ -67,6 +67,10 @@ test-scenarios:  ## L2: black-box scenarios (hsearch; downloads the embedding mo
 .PHONY: test-all
 test-all: test test-scenarios  ## L1 + L2: all automated tests
 
+.PHONY: test-scripts
+test-scripts:  ## helper scripts in scripts/: tests and lint (see scripts/README.md)
+	@$(MAKE) -C scripts test lint
+
 BKMR_DEV_DIR ?= /tmp/bkmr-dev
 .PHONY: test-env
 test-env:  ## L3: seed $(BKMR_DEV_DIR) for manual editor testing (nvim, IntelliJ; see TESTING.md)

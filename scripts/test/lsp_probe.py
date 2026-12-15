@@ -110,9 +110,13 @@ def complete(client: LspClient, languages: list[str], prefix: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--bin", default="bkmr", help="bkmr binary (default: bkmr on PATH)")
-    parser.add_argument("-v", "--verbose", action="store_true", help="show server stderr and raw responses")
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="show server stderr and raw responses"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("capabilities", help="print server capabilities")
     p_complete = sub.add_parser("complete", help="completion labels per languageId")
@@ -133,11 +137,16 @@ def main() -> None:
         complete(client, args.languages, args.prefix)
     elif args.cmd == "list":
         arguments = [{"language": args.language}] if args.language else [{}]
-        result = client.request("workspace/executeCommand", {"command": "bkmr.listSnippets", "arguments": arguments})
+        result = client.request(
+            "workspace/executeCommand", {"command": "bkmr.listSnippets", "arguments": arguments}
+        )
         for s in (result or {}).get("snippets", []):
             print(f"{s['id']:>5}  {s['title']:<40} {','.join(s['tags'])}")
     elif args.cmd == "get":
-        result = client.request("workspace/executeCommand", {"command": "bkmr.getSnippet", "arguments": [{"id": args.id}]})
+        result = client.request(
+            "workspace/executeCommand",
+            {"command": "bkmr.getSnippet", "arguments": [{"id": args.id}]},
+        )
         print(json.dumps(result, indent=2))
     client.close()
 
