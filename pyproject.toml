@@ -1,6 +1,6 @@
 [project]
 name = "bkmr"
-version = "8.11.3"
+version = "8.11.4"
 description = "Super fast bookmark manager with semantic full text search'"
 authors = [
     {name = "sysid", email = "sysid@gmx.de"},
@@ -44,7 +44,7 @@ allow-direct-references = true
 packages = ["py"]
 
 [tool.bumpversion]
-current_version = "8.11.3"
+current_version = "8.11.4"
 # Two forms: X.Y.Z and the release candidate X.Y.Z-rc.N. rc is optional and omitted at its first
 # value 0, so bump patch|minor|major resets it and writes a final version, as before RCs. Entering
 # and leaving an RC uses --new-version from the Makefile (rc-*, release); bump-rc bumps rc.
