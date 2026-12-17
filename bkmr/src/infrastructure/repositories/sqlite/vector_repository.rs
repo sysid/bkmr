@@ -403,37 +403,56 @@ mod tests {
 
     #[test]
     fn given_filtered_out_neighbors_when_searching_then_returns_farther_allowed_ids() {
+        // Arrange: 210 neighbours, more than the old 200-row over-fetch window
         let repo = setup_test_repo();
         for id in 1..=210 {
             repo.upsert_embedding(id, &[id as f32, 0.0, 0.0, 0.0])
                 .unwrap();
         }
-
-        let query = [0.0; 4];
         let selected = HashSet::from([207, 208, 999]);
-        assert_eq!(
-            repo.search_nearest_filtered(&query, 2, Some(&selected))
-                .unwrap(),
-            vec![(207, 207.0), (208, 208.0)],
-        );
-        assert_eq!(
-            repo.search_nearest_filtered(&query, 2, None).unwrap(),
-            vec![(1, 1.0), (2, 2.0)],
-        );
+
+        // Act
+        let results = repo
+            .search_nearest_filtered(&[0.0; 4], 2, Some(&selected))
+            .unwrap();
+
+        // Assert
+        assert_eq!(results, vec![(207, 207.0), (208, 208.0)]);
+    }
+
+    #[test]
+    fn given_embeddings_when_searching_unfiltered_then_returns_nearest() {
+        // Arrange
+        let repo = setup_test_repo();
+        for id in 1..=3 {
+            repo.upsert_embedding(id, &[id as f32, 0.0, 0.0, 0.0])
+                .unwrap();
+        }
+
+        // Act
+        let results = repo.search_nearest_filtered(&[0.0; 4], 2, None).unwrap();
+
+        // Assert
+        assert_eq!(results, vec![(1, 1.0), (2, 2.0)]);
     }
 
     #[test]
     fn given_empty_filter_when_searching_then_returns_no_neighbors() {
+        // Arrange
         let repo = setup_test_repo();
         repo.upsert_embedding(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        assert!(repo
+
+        // Act
+        let empty_filter = repo
             .search_nearest_filtered(&[0.0; 4], 2, Some(&HashSet::new()))
-            .unwrap()
-            .is_empty());
-        assert!(repo
+            .unwrap();
+        let zero_limit = repo
             .search_nearest_filtered(&[0.0; 4], 0, Some(&HashSet::from([1])))
-            .unwrap()
-            .is_empty());
+            .unwrap();
+
+        // Assert
+        assert!(empty_filter.is_empty());
+        assert!(zero_limit.is_empty());
     }
 
     #[test]
