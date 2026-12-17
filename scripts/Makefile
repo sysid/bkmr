@@ -13,7 +13,7 @@ bash_scripts = $(root)/tools/bkmr-render \
                $(root)/test/lib/seed.sh $(root)/test/lib/bkmr-dev $(wildcard $(root)/test/hsearch/*.sh)
 py_scripts   = $(root)/tools/bkmr-image-note $(root)/test/lsp_probe.py
 py_tests     = $(wildcard $(root)/tools/tests/test_*.py)
-bats_tests   = $(wildcard $(root)/tools/tests/*.bats)
+bats_tests   = $(wildcard $(root)/tools/tests/*.bats) $(wildcard $(root)/test/release/*.bats)
 
 # cwebp -z 9 takes ~1 s per image, so the image tests run in parallel.
 pytest = uv run --no-project --with pytest --with pytest-xdist pytest -q -n auto
