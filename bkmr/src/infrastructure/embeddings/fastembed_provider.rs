@@ -1,6 +1,6 @@
 use crate::domain::embedding::Embedder;
 use crate::domain::error::{DomainError, DomainResult};
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions};
 use std::sync::Mutex;
 use tracing::{debug, info, instrument, warn};
 
@@ -90,6 +90,17 @@ impl FastEmbedEmbedding {
         })
     }
 
+    /// Pins ONNX Runtime to the CPU. Left to ort's default (`MaxEfficiency`), the macOS build
+    /// registers the CoreML provider, whose session setup is paid on every process start: a
+    /// one-query CLI call went from ~0.4s to ~4.5s with fastembed 7.8 / ort 2.0.0-rc.15, with
+    /// identical results. bkmr is a short-lived CLI, so setup cost dominates.
+    fn init_options(&self, cache_dir: String) -> TextInitOptions {
+        TextInitOptions::new(self.embedding_model.clone())
+            .with_cache_dir(cache_dir.into())
+            .with_show_download_progress(true)
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+    }
+
     fn embed_with_prefix(&self, text: &str, prefix: &str) -> DomainResult<Option<Vec<f32>>> {
         let prefixed = format!("{}{}", prefix, text);
         let mut guard = self.model.lock().map_err(|e| {
@@ -120,9 +131,7 @@ impl FastEmbedEmbedding {
                 "Lazy-loading ONNX model {:?}, cache={}",
                 self.embedding_model, cache_dir
             );
-            let options = TextInitOptions::new(self.embedding_model.clone())
-                .with_cache_dir(cache_dir.into())
-                .with_show_download_progress(true);
+            let options = self.init_options(cache_dir);
             let model = TextEmbedding::try_new(options).map_err(|e| {
                 warn!(error = %e, model = ?self.embedding_model, "Failed to initialize embedding model");
                 DomainError::ConfigurationError(format!(
@@ -154,5 +163,19 @@ impl Embedder for FastEmbedEmbedding {
 
     fn dimensions(&self) -> usize {
         self.dims
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_default_model_when_building_init_options_then_runs_on_cpu_only() {
+        let embedder = FastEmbedEmbedding::default_model();
+
+        let options = embedder.init_options("/tmp/bkmr-test-cache".to_string());
+
+        assert_eq!(options.auto_device, Some(AutoDevicePolicy::PreferCPU));
     }
 }
