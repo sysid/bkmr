@@ -52,6 +52,35 @@ fn query_dimensions(conn: &Connection) -> DomainResult<Option<usize>> {
     }
 }
 
+fn query_nearest(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> DomainResult<Vec<(i32, f64)>> {
+    let mut stmt = conn.prepare(sql).map_err(|e| {
+        DomainError::BookmarkOperationFailed(format!(
+            "Failed to prepare vector search query: {}",
+            e
+        ))
+    })?;
+
+    let results = stmt
+        .query_map(params, |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| {
+            DomainError::BookmarkOperationFailed(format!("Vector search query failed: {}", e))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            DomainError::BookmarkOperationFailed(format!(
+                "Failed to collect vector search results: {}",
+                e
+            ))
+        })?;
+
+    debug!("Vector search returned {} results", results.len());
+    Ok(results)
+}
+
 impl SqliteVectorRepository {
     /// Open a rusqlite connection to the given database URL.
     /// The sqlite-vec extension must already be registered via register_sqlite_vec().
@@ -188,39 +217,15 @@ impl VectorRepository for SqliteVectorRepository {
         limit: usize,
     ) -> DomainResult<Vec<(i32, f64)>> {
         let conn = lock_conn(&self.conn)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT rowid, distance \
-                 FROM vec_bookmarks \
-                 WHERE embedding MATCH ?1 \
-                 ORDER BY distance \
-                 LIMIT ?2",
-            )
-            .map_err(|e| {
-                DomainError::BookmarkOperationFailed(format!(
-                    "Failed to prepare vector search query: {}",
-                    e
-                ))
-            })?;
-
-        let results = stmt
-            .query_map(
-                rusqlite::params![query_embedding.as_bytes(), limit as i64],
-                |row| Ok((row.get::<_, i32>(0)?, row.get::<_, f64>(1)?)),
-            )
-            .map_err(|e| {
-                DomainError::BookmarkOperationFailed(format!("Vector search query failed: {}", e))
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                DomainError::BookmarkOperationFailed(format!(
-                    "Failed to collect vector search results: {}",
-                    e
-                ))
-            })?;
-
-        debug!("Vector search returned {} results", results.len());
-        Ok(results)
+        query_nearest(
+            &conn,
+            "SELECT rowid, distance \
+             FROM vec_bookmarks \
+             WHERE embedding MATCH ?1 \
+             ORDER BY distance \
+             LIMIT ?2",
+            rusqlite::params![query_embedding.as_bytes(), limit as i64],
+        )
     }
 
     fn has_embeddings(&self) -> DomainResult<bool> {
@@ -285,17 +290,29 @@ impl VectorRepository for SqliteVectorRepository {
         match filter_ids {
             None => self.search_nearest(query_embedding, limit),
             Some(ids) => {
-                // Over-fetch and post-filter: fetch more results than needed,
-                // then filter to only include IDs in the allowed set.
-                // For bkmr's scale (hundreds to low thousands), this is efficient.
-                let overfetch_limit = std::cmp::max(limit * 10, 200);
-                let all_results = self.search_nearest(query_embedding, overfetch_limit)?;
-                let filtered: Vec<(i32, f64)> = all_results
-                    .into_iter()
-                    .filter(|(id, _)| ids.contains(id))
-                    .take(limit)
-                    .collect();
-                Ok(filtered)
+                let limit = limit.min(ids.len());
+                if limit == 0 {
+                    return Ok(Vec::new());
+                }
+
+                // Filter inside vec0's KNN scan, before it chooses the top k.
+                // A bound JSON array avoids one SQL parameter per bookmark.
+                let ids = serde_json::to_string(ids).map_err(|e| {
+                    DomainError::BookmarkOperationFailed(format!(
+                        "Failed to encode vector search filter: {}",
+                        e
+                    ))
+                })?;
+                let conn = lock_conn(&self.conn)?;
+                query_nearest(
+                    &conn,
+                    "SELECT rowid, distance \
+                     FROM vec_bookmarks \
+                     WHERE embedding MATCH ?1 AND k = ?2 \
+                       AND rowid IN (SELECT value FROM json_each(?3)) \
+                     ORDER BY distance",
+                    rusqlite::params![query_embedding.as_bytes(), limit as i64, ids],
+                )
             }
         }
     }
@@ -382,6 +399,41 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&10));
         assert!(ids.contains(&20));
+    }
+
+    #[test]
+    fn given_filtered_out_neighbors_when_searching_then_returns_farther_allowed_ids() {
+        let repo = setup_test_repo();
+        for id in 1..=210 {
+            repo.upsert_embedding(id, &[id as f32, 0.0, 0.0, 0.0])
+                .unwrap();
+        }
+
+        let query = [0.0; 4];
+        let selected = HashSet::from([207, 208, 999]);
+        assert_eq!(
+            repo.search_nearest_filtered(&query, 2, Some(&selected))
+                .unwrap(),
+            vec![(207, 207.0), (208, 208.0)],
+        );
+        assert_eq!(
+            repo.search_nearest_filtered(&query, 2, None).unwrap(),
+            vec![(1, 1.0), (2, 2.0)],
+        );
+    }
+
+    #[test]
+    fn given_empty_filter_when_searching_then_returns_no_neighbors() {
+        let repo = setup_test_repo();
+        repo.upsert_embedding(1, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert!(repo
+            .search_nearest_filtered(&[0.0; 4], 2, Some(&HashSet::new()))
+            .unwrap()
+            .is_empty());
+        assert!(repo
+            .search_nearest_filtered(&[0.0; 4], 0, Some(&HashSet::from([1])))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
