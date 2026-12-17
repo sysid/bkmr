@@ -6,9 +6,16 @@ PREFIX ?= /usr/local
 BINPREFIX ?= "$(PREFIX)/bin"
 
 VERSION       = $(shell cat VERSION)
+# The one rule for "release candidate or final" (SemVer: a pre-release contains "-", e.g.
+# 8.12.0-rc.1). Non-empty for an RC. Used by create-release and by the release-target guards.
+IS_RC         = $(findstring -,$(VERSION))
 
 SHELL	= bash
 .ONESHELL:
+# With .ONESHELL (GNU make >= 3.82) a recipe is one bash script: without -e a failed line does
+# not stop it, e.g. a refused bump-my-version would still push and create the release.
+# make 3.81 (macOS) ignores both .ONESHELL and .SHELLFLAGS and stops after a failed line anyway.
+.SHELLFLAGS := -e -o pipefail -c
 
 app_root := $(if $(PROJ_DIR),$(PROJ_DIR),$(CURDIR))
 
@@ -112,7 +119,9 @@ generate-ci:  ## generate-ci
 	maturin generate-ci github --platform macos --platform linux -m bkmr/Cargo.toml
 
 .PHONY: upload
-upload:  ## Publish to crates.io
+# A crates.io version is permanent (yank only), so release candidates stay off it.
+upload: rc_hint = release candidates are not published to crates.io; upload the final version after 'make release'.
+upload: require-final  ## Publish to crates.io
 	@test -n "$$CARGO_REGISTRY_TOKEN" || { echo "Error: CARGO_REGISTRY_TOKEN not set"; exit 1; }
 	cd $(pkg_src) && cargo publish
 	# pushd $(pkg_src) && cargo release publish --execute
@@ -163,25 +172,73 @@ uninstall:  ## uninstall
 	rm -vf ~/.bash_completions/bkmr
 
 .PHONY: bump-major
-bump-major:  check-github-token  ## bump-major, tag and push
+bump-major:  require-final check-github-token  ## bump-major, tag and push
 	bump-my-version bump --commit --tag major
 	git push
 	git push --tags
 	@$(MAKE) create-release
 
 .PHONY: bump-minor
-bump-minor:  check-github-token  ## bump-minor, tag and push
+bump-minor:  require-final check-github-token  ## bump-minor, tag and push
 	bump-my-version bump --commit --tag minor
 	git push
 	git push --tags
 	@$(MAKE) create-release
 
 .PHONY: bump-patch
-bump-patch:  check-github-token  ## bump-patch, tag and push
+bump-patch:  require-final check-github-token  ## bump-patch, tag and push
 	bump-my-version bump --commit --tag patch
 	git push
 	git push --tags
 	@$(MAKE) create-release
+
+# Release candidates, opt-in: rc-* enters X.Y.Z-rc.1, bump-rc makes rc.N+1, release leaves the
+# RC as X.Y.Z. A pre-release is not GitHub's "latest", so homebrew-core does not pick it up.
+.PHONY: rc-major rc-minor rc-patch
+rc-major:  ## start release candidate X+1.0.0-rc.1, tag and push
+rc-minor:  ## start release candidate X.Y+1.0-rc.1, tag and push
+rc-patch:  ## start release candidate X.Y.Z+1-rc.1, tag and push
+rc-major rc-minor rc-patch: require-final check-github-token
+	bump-my-version bump --commit --tag --new-version "$$(bump-my-version show --increment $(@:rc-%=%) new_version)-rc.1"
+	git push
+	git push --tags
+	@$(MAKE) create-release
+
+.PHONY: bump-rc
+bump-rc: final_hint = start a release candidate with 'make rc-patch|rc-minor|rc-major'.
+bump-rc: require-rc check-github-token  ## next release candidate X.Y.Z-rc.N+1, tag and push
+	bump-my-version bump --commit --tag rc
+	git push
+	git push --tags
+	@$(MAKE) create-release
+
+.PHONY: release
+release: final_hint = no candidate to release; use 'make bump-patch|bump-minor|bump-major'.
+release: require-rc check-github-token  ## release the current candidate X.Y.Z-rc.N as X.Y.Z, tag and push
+	bump-my-version bump --commit --tag --new-version "$(firstword $(subst -, ,$(VERSION)))"
+	git push
+	git push --tags
+	@$(MAKE) create-release
+
+# Guards, as prerequisites so they stop make before anything changes. A bump-* on an RC would
+# silently abandon it (8.12.0-rc.1 -> 8.12.1); bump-rc on a final version would make 8.11.3-rc.1.
+# rc_hint and final_hint say what to do instead. upload, bump-rc and release set their own as
+# target-specific variables, which the guard inherits as their prerequisite.
+rc_hint = use 'make bump-rc' for the next candidate or 'make release' to release it.
+
+.PHONY: require-final
+require-final:
+	@if [ -n "$(IS_RC)" ]; then \
+		echo "VERSION $(VERSION) is a release candidate: $(rc_hint)" >&2; \
+		exit 1; \
+	fi
+
+.PHONY: require-rc
+require-rc:
+	@if [ -z "$(IS_RC)" ]; then \
+		echo "VERSION $(VERSION) is final: $(final_hint)" >&2; \
+		exit 1; \
+	fi
 
 .PHONY: create-release
 create-release: check-github-token  ## create a release on GitHub via the gh cli
@@ -190,7 +247,7 @@ create-release: check-github-token  ## create a release on GitHub via the gh cli
 		exit 1; \
 	else \
 		echo "Creating GitHub release for v$(VERSION)"; \
-		gh release create "v$(VERSION)" --generate-notes --latest; \
+		gh release create "v$(VERSION)" --generate-notes $(if $(IS_RC),--prerelease,--latest); \
 	fi
 
 .PHONY: check-github-token

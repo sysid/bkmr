@@ -16,7 +16,8 @@ scripts/
     ├── lib/seed.sh        fresh database with a named dataset
     ├── lib/bkmr-dev       bkmr against a throwaway DB, debug log to a file (editor testing)
     ├── lsp_probe.py       ad-hoc LSP client
-    └── hsearch/           L2 scenario suite: setup.sh, verify.sh, cleanup.sh
+    ├── hsearch/           L2 scenario suite: setup.sh, verify.sh, cleanup.sh
+    └── release/           tests of the root Makefile's release targets (fake gh, local origin)
 ```
 
 Not here: `bkmr/skills/bkmr-memory/scripts/due-report.py`. It ships inside the binary with the

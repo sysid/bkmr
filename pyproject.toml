@@ -45,8 +45,11 @@ packages = ["py"]
 
 [tool.bumpversion]
 current_version = "8.11.3"
-parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)"
-serialize = ["{major}.{minor}.{patch}"]
+# Two forms: X.Y.Z and the release candidate X.Y.Z-rc.N. rc is optional and omitted at its first
+# value 0, so bump patch|minor|major resets it and writes a final version, as before RCs. Entering
+# and leaving an RC uses --new-version from the Makefile (rc-*, release); bump-rc bumps rc.
+parse = "(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)(-rc\\.(?P<rc>\\d+))?"
+serialize = ["{major}.{minor}.{patch}-rc.{rc}", "{major}.{minor}.{patch}"]
 #search = "{current_version}"
 #replace = "{new_version}"
 search = "version = \"{current_version}\""  # Updated to match the full line precisely

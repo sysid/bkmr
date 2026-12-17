@@ -55,3 +55,28 @@ make bump-patch   # or bump-minor, bump-major
 This runs immediately and is visible to everyone: it bumps `VERSION`, `pyproject.toml`,
 `bkmr/Cargo.toml` and `bkmr/Cargo.lock` in one commit, tags it, pushes, and creates a GitHub
 release with generated notes. It needs `bump-my-version`, `gh` and `GITHUB_TOKEN`.
+
+### Release candidates (optional)
+
+To try a version before Homebrew picks it up, release a candidate `X.Y.Z-rc.N` first:
+
+```text
+make rc-minor     8.11.3      → 8.12.0-rc.1   or rc-patch, rc-major
+  (try it; fix on main)
+make bump-rc      8.12.0-rc.1 → 8.12.0-rc.2
+make release      8.12.0-rc.2 → 8.12.0        the final release
+```
+
+Each step is a commit, a tag, a push and a GitHub release, as above. A version containing `-` is
+released as a GitHub pre-release, never as "Latest", so homebrew-core stays on the last final
+version. The tag still publishes wheels to PyPI as a pre-release (`8.12.0rc1`), which pip and uv
+skip unless asked: `uv tool install --prerelease=allow bkmr==8.12.0rc1`. `make upload` refuses
+candidates, so they never reach crates.io.
+
+An RC trials the static-onnxruntime builds (PyPI wheel, `make all`), not Homebrew's build with
+`system-ort`. Check that one locally with
+`cargo build --release --no-default-features --features system-ort --manifest-path bkmr/Cargo.toml`.
+
+The targets refuse what does not fit the current version: `bump-*` and `rc-*` on a candidate,
+`bump-rc` and `release` on a final version. The tests are in `scripts/test/release/release.bats`
+(`make test-scripts`).

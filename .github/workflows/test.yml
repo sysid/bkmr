@@ -30,3 +30,11 @@ jobs:
           key: ${{ matrix.runner }}
       - name: make test
         run: make test
+      # make test builds debug only; the release profile (lto, codegen-units = 1) otherwise links
+      # for the first time after the tag is pushed. 8.11.2 shipped with a macOS release build that
+      # could not link (fixed in c0ee83e).
+      # ponytail: macOS only, where that break happened. Add ubuntu if a Linux-only release break
+      # ever slips through (Linux release builds run only in release_wheels.yml).
+      - name: Release build (LTO link check)
+        if: matrix.runner == 'macos-15'
+        run: cargo build --release --locked --manifest-path bkmr/Cargo.toml
