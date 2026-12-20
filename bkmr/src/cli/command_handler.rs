@@ -249,8 +249,6 @@ impl SearchCommandHandler {
         } else {
             use crate::cli::process::process;
 
-            eprintln!("{}", "Selection: ".green());
-
             process(bookmarks, &self.services, &self.settings)?;
         }
         Ok(())

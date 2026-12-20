@@ -11,7 +11,7 @@ root := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 
 bash_scripts = $(root)/tools/bkmr-render \
                $(root)/test/lib/seed.sh $(root)/test/lib/bkmr-dev $(wildcard $(root)/test/hsearch/*.sh)
-py_scripts   = $(root)/tools/bkmr-image-note $(root)/test/lsp_probe.py
+py_scripts   = $(root)/tools/bkmr-image-note $(root)/test/lsp_probe.py $(root)/test/lib/tty_run.py
 py_tests     = $(wildcard $(root)/tools/tests/test_*.py)
 bats_tests   = $(wildcard $(root)/tools/tests/*.bats) $(wildcard $(root)/test/release/*.bats)
 

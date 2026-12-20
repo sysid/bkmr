@@ -15,6 +15,7 @@ scripts/
 └── test/           for bkmr developers: test data and manual test support (see TESTING.md)
     ├── lib/seed.sh        fresh database with a named dataset
     ├── lib/bkmr-dev       bkmr against a throwaway DB, debug log to a file (editor testing)
+    ├── lib/tty_run.py     run a command on a pseudo-terminal and answer its prompt
     ├── lsp_probe.py       ad-hoc LSP client
     ├── hsearch/           L2 scenario suite: setup.sh, verify.sh, cleanup.sh
     └── release/           tests of the root Makefile's release targets (fake gh, local origin)

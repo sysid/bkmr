@@ -1,7 +1,8 @@
 // src/cli/process.rs
 
+use crossterm::style::Stylize;
 use regex::Regex;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
 use tracing::{debug, instrument};
 
@@ -17,7 +18,7 @@ use crate::cli::error::{CliError, CliResult};
 use crate::domain::bookmark::Bookmark;
 use crate::domain::services::clipboard::ClipboardService;
 use crate::infrastructure::di::ServiceContainer;
-use crate::util::helper::{confirm, ensure_int_vector};
+use crate::util::helper::{confirm, ensure_int_vector, should_use_color};
 
 /// Process a list of bookmarks interactively
 #[instrument(skip_all, level = "debug")]
@@ -42,6 +43,12 @@ pub fn process(
        h:              help
    "#;
 
+    if should_use_color(settings.no_color, io::stderr().is_terminal()) {
+        eprintln!("{}", "Selection: ".green());
+    } else {
+        eprintln!("Selection: ");
+    }
+
     let regex = Regex::new(r"^\d+").unwrap();
     loop {
         eprint!("> ");
@@ -60,17 +67,16 @@ pub fn process(
                 if tokens.len() == 1 {
                     // Just "p" command, print all ids
                     print_all_bookmark_ids(bookmarks)?;
-                } else if let Some(indices) = ensure_int_vector(&tokens[1..]) {
+                } else if let Some(indices) = parse_selection(&tokens[1..], bookmarks) {
                     // "p" with indices
                     print_bookmark_ids(indices, bookmarks)?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
             }
             "d" => {
-                if let Some(indices) = ensure_int_vector(&tokens[1..]) {
+                if let Some(indices) = parse_selection(&tokens[1..], bookmarks) {
                     delete_bookmarks_by_indices(
                         indices,
                         bookmarks,
@@ -78,7 +84,6 @@ pub fn process(
                         settings,
                     )?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
@@ -92,7 +97,7 @@ pub fn process(
                         services.template_service.clone(),
                         settings,
                     )?;
-                } else if let Some(indices) = ensure_int_vector(&tokens[1..]) {
+                } else if let Some(indices) = parse_selection(&tokens[1..], bookmarks) {
                     edit_bookmarks_by_indices(
                         indices,
                         bookmarks,
@@ -101,13 +106,12 @@ pub fn process(
                         settings,
                     )?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
             }
             "t" => {
-                if let Some(indices) = ensure_int_vector(&tokens[1..]) {
+                if let Some(indices) = parse_selection(&tokens[1..], bookmarks) {
                     touch_bookmarks_by_indices(
                         indices,
                         bookmarks,
@@ -115,13 +119,12 @@ pub fn process(
                         settings,
                     )?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
             }
             "y" => {
-                if let Some(indices) = ensure_int_vector(&tokens[1..]) {
+                if let Some(indices) = parse_selection(&tokens[1..], bookmarks) {
                     yank_bookmark_urls_by_indices(
                         indices,
                         bookmarks,
@@ -130,7 +133,6 @@ pub fn process(
                         services.action_service.clone(),
                     )?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
@@ -138,7 +140,7 @@ pub fn process(
             "h" => println!("{}", help_text),
             "q" => break,
             s if regex.is_match(s) => {
-                if let Some(indices) = ensure_int_vector(&tokens) {
+                if let Some(indices) = parse_selection(&tokens, bookmarks) {
                     // Instead of just opening, perform the default action
                     execute_default_actions_by_indices(
                         indices,
@@ -146,7 +148,6 @@ pub fn process(
                         services.action_service.clone(),
                     )?;
                 } else {
-                    eprintln!("Invalid input, only numbers allowed");
                     continue;
                 }
                 break;
@@ -171,6 +172,23 @@ fn parse_input(input: &str) -> Vec<String> {
         .split_whitespace()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// List positions the user typed. Says on stderr what is wrong and returns `None` if any entry is
+/// unusable, so that a typo stops the whole selection instead of running the rest of it.
+fn parse_selection(tokens: &[String], bookmarks: &[Bookmark]) -> Option<Vec<i32>> {
+    let Some(indices) = ensure_int_vector(tokens) else {
+        eprintln!("Invalid input, only numbers allowed");
+        return None;
+    };
+    if let Some(index) = indices
+        .iter()
+        .find(|index| get_bookmark_by_index(**index, bookmarks).is_none())
+    {
+        eprintln!("Index {} out of range, nothing done", index);
+        return None;
+    }
+    Some(indices)
 }
 
 /// Get bookmark by index in the displayed list
@@ -823,6 +841,36 @@ mod tests {
         let input = "p 1,2,3";
         let tokens = parse_input(input);
         assert_eq!(tokens, vec!["p", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn given_positions_in_the_list_when_parse_selection_then_returns_them_in_order() {
+        let bookmarks = vec![
+            Bookmark::new("https://one.com", "One", "", HashSet::new()).unwrap(),
+            Bookmark::new("https://two.com", "Two", "", HashSet::new()).unwrap(),
+        ];
+
+        let selection = parse_selection(&parse_input("2,1"), &bookmarks);
+
+        assert_eq!(selection, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn given_one_position_outside_the_list_when_parse_selection_then_nothing_is_selected() {
+        let bookmarks = vec![
+            Bookmark::new("https://one.com", "One", "", HashSet::new()).unwrap(),
+            Bookmark::new("https://two.com", "Two", "", HashSet::new()).unwrap(),
+        ];
+
+        assert_eq!(parse_selection(&parse_input("2,44"), &bookmarks), None);
+        assert_eq!(parse_selection(&parse_input("0,1"), &bookmarks), None);
+    }
+
+    #[test]
+    fn given_non_number_when_parse_selection_then_nothing_is_selected() {
+        let bookmarks = vec![Bookmark::new("https://one.com", "One", "", HashSet::new()).unwrap()];
+
+        assert_eq!(parse_selection(&parse_input("1,abc"), &bookmarks), None);
     }
 
     #[test]

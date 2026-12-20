@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 export BKMR_DB_URL="/tmp/bkmr_hsearch_test.db"
 BKMR="${BKMR_BIN:-$REPO_ROOT/bkmr/target/debug/bkmr}"
+TTY_RUN="python3 $SCRIPT_DIR/../lib/tty_run.py"
 PASS=0
 FAIL=0
 
@@ -73,6 +74,26 @@ check "limit" \
 # Piped output is tab-delimited
 check "piped output" \
     "$BKMR hsearch 'kubernetes' --np 2>/dev/null | head -1 | python3 -c 'import sys; assert \"\\t\" in sys.stdin.read()'"
+
+# On a terminal: numbered list in ranking order, each hit with score and match marker
+check "terminal list" \
+    "$TTY_RUN q $BKMR hsearch 'kubernetes health check' | grep -Eq '^ *1\. .+ \[12\] \(score: 0\.[0-9]{4}\) \[kw\] sim 0\.[0-9]{3}$'"
+
+# The prompt is the one of `search`: numbers are list positions, not IDs
+check "prompt selects by position" \
+    "ID=\$($BKMR hsearch kubernetes --json --np 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[1][\"id\"])') && $TTY_RUN 'p 2' $BKMR hsearch kubernetes | grep -Eq \"^(> )?\$ID$\""
+
+# Unlike `search`, a single hit is not opened unasked: the nearest match may be unrelated
+check "single hit prompts" \
+    "$TTY_RUN q $BKMR hsearch kubernetes --limit 1 | grep -q '^Selection:' && $BKMR search --json --np '' 2>/dev/null | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r and all(x[\"access_count\"]==0 for x in r)'"
+
+# A typo must not run the valid part of the selection: nothing happens and the prompt returns
+check "prompt rejects position outside the list" \
+    "OUT=\$($TTY_RUN \$'p 1,44\nq' $BKMR hsearch kubernetes) && grep -q 'Index 44 out of range' <<<\"\$OUT\" && ! grep -Eq '^(> )?[0-9]+$' <<<\"\$OUT\""
+
+# Redirected input belongs to the caller (e.g. a `while read` loop), it is not a selection
+check "no prompt without terminal input" \
+    "OUT=\$($TTY_RUN '' bash -c \"echo 'p 1' | $BKMR hsearch kubernetes\") && grep -q '^Found' <<<\"\$OUT\" && ! grep -q '^Selection:' <<<\"\$OUT\""
 
 # search command still works (regression). Piped output is the comma-separated
 # id list; stderr's "Found N bookmarks" also matches on zero hits, so assert ids.
