@@ -4,13 +4,20 @@ use tempfile::TempDir;
 
 #[test]
 fn given_debug_flag_when_running_then_enables_debug_mode() {
-    // let config = init_test_env();
-    // let _guard = EnvGuard::new();
-    let mut cmd = cargo_bin_cmd!("bkmr");
-    cmd.args(["-d", "-d"]).assert().success();
-    // cmd.args(&["-d", "-d"])
-    //     .assert()
-    //     .stderr(predicate::str::contains("Debug mode: debug"));
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("debug.db");
+    cargo_bin_cmd!("bkmr")
+        .arg("create-db")
+        .arg(&db)
+        .assert()
+        .success();
+
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["-d", "-d"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Debug mode: debug"));
 }
 
 /// Runs `bkmr search` against `db` and returns all bookmarks as JSON.
