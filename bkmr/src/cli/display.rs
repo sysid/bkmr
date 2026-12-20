@@ -113,6 +113,10 @@ pub struct DisplayBookmark {
 
     #[builder(default)]
     pub file_mtime: Option<i32>,
+
+    /// Why a ranked search returned this bookmark, shown after the ID
+    #[builder(default)]
+    pub match_info: Option<String>,
 }
 
 impl DisplayBookmark {
@@ -172,6 +176,7 @@ impl Default for DisplayBookmark {
             embeddable: false,
             file_path: None,
             file_mtime: None,
+            match_info: None,
         }
     }
 }
@@ -189,7 +194,22 @@ pub fn show_bookmarks(
 
     let use_color =
         crate::util::helper::should_use_color(settings.no_color, io::stderr().is_terminal());
-    let mut stderr = io::stderr().lock();
+    render_bookmarks(
+        &mut io::stderr().lock(),
+        bookmarks,
+        fields,
+        use_color,
+        settings,
+    );
+}
+
+fn render_bookmarks(
+    out: &mut impl Write,
+    bookmarks: &[DisplayBookmark],
+    fields: &[DisplayField],
+    use_color: bool,
+    settings: &crate::config::Settings,
+) {
     let first_col_width = bookmarks.len().to_string().len();
 
     for (i, bm) in bookmarks.iter().enumerate() {
@@ -197,7 +217,7 @@ pub fn show_bookmarks(
         if fields.contains(&DisplayField::Title) {
             let title_line = format!("{:first_col_width$}. {}", i + 1, bm.title);
             let _ = write!(
-                &mut stderr,
+                out,
                 "{}",
                 if use_color {
                     title_line.green().to_string()
@@ -209,10 +229,22 @@ pub fn show_bookmarks(
 
         // ID
         if fields.contains(&DisplayField::Id) {
-            let _ = writeln!(&mut stderr, " [{}]", bm.id);
-        } else {
-            let _ = writeln!(&mut stderr);
+            let _ = write!(out, " [{}]", bm.id);
         }
+
+        // Match info (cyan)
+        if let Some(match_info) = &bm.match_info {
+            let _ = write!(
+                out,
+                " {}",
+                if use_color {
+                    match_info.as_str().cyan().to_string()
+                } else {
+                    match_info.clone()
+                }
+            );
+        }
+        let _ = writeln!(out);
 
         // URL (yellow)
         if fields.contains(&DisplayField::Url) {
@@ -223,7 +255,7 @@ pub fn show_bookmarks(
             };
             let url_line = format!("{:first_col_width$}  {}", "", formatted_url);
             let _ = writeln!(
-                &mut stderr,
+                out,
                 "{}",
                 if use_color {
                     url_line.yellow().to_string()
@@ -235,7 +267,7 @@ pub fn show_bookmarks(
 
         // Description
         if fields.contains(&DisplayField::Description) && !bm.description.is_empty() {
-            let _ = writeln!(&mut stderr, "{:first_col_width$}  {}", "", bm.description);
+            let _ = writeln!(out, "{:first_col_width$}  {}", "", bm.description);
         }
 
         // Tags (blue)
@@ -244,7 +276,7 @@ pub fn show_bookmarks(
             if tags.find(|c: char| !c.is_whitespace()).is_some() {
                 let tag_line = format!("{:first_col_width$}  {}", "", tags.trim());
                 let _ = writeln!(
-                    &mut stderr,
+                    out,
                     "{}",
                     if use_color {
                         tag_line.blue().to_string()
@@ -277,7 +309,7 @@ pub fn show_bookmarks(
         // Embeddable status
         if fields.contains(&DisplayField::Embeddable) {
             let _ = writeln!(
-                &mut stderr,
+                out,
                 "{:first_col_width$}  Embeddable: {}",
                 "",
                 if bm.embeddable { "yes" } else { "no" }
@@ -286,11 +318,7 @@ pub fn show_bookmarks(
 
         // Print access count and embedding info if any exist
         if !flags_and_embedding_line.is_empty() {
-            let _ = writeln!(
-                &mut stderr,
-                "{:first_col_width$}  {}",
-                "", flags_and_embedding_line
-            );
+            let _ = writeln!(out, "{:first_col_width$}  {}", "", flags_and_embedding_line);
         }
 
         // Created and Last update timestamps (magenta)
@@ -304,7 +332,7 @@ pub fn show_bookmarks(
                 "", created_str, bm.last_update_ts
             );
             let _ = writeln!(
-                &mut stderr,
+                out,
                 "{}",
                 if use_color {
                     ts_line.magenta().to_string()
@@ -324,7 +352,7 @@ pub fn show_bookmarks(
                     "", formatted_path, formatted_time
                 );
                 let _ = writeln!(
-                    &mut stderr,
+                    out,
                     "{}",
                     if use_color {
                         file_line.dark_grey().to_string()
@@ -335,7 +363,7 @@ pub fn show_bookmarks(
             }
         }
 
-        let _ = writeln!(&mut stderr);
+        let _ = writeln!(out);
     }
 }
 
@@ -366,6 +394,7 @@ mod display_tests {
                 embeddable: true,
                 file_path: None,
                 file_mtime: None,
+                match_info: None,
             },
             DisplayBookmark {
                 id: 2,
@@ -380,6 +409,7 @@ mod display_tests {
                 embeddable: false,
                 file_path: None,
                 file_mtime: None,
+                match_info: None,
             },
             DisplayBookmark {
                 id: 3,
@@ -394,6 +424,7 @@ mod display_tests {
                 embeddable: true,
                 file_path: None,
                 file_mtime: None,
+                match_info: None,
             },
         ]
     }
@@ -418,6 +449,48 @@ mod display_tests {
         assert_eq!(embedded.get_value(&DisplayField::Embedding), "yes");
         assert_eq!(not_embedded.get_value(&DisplayField::Embedding), "");
         assert_eq!(unknown.get_value(&DisplayField::Embedding), "unknown");
+    }
+
+    fn rendered(bookmark: DisplayBookmark) -> String {
+        let mut out = Vec::new();
+        render_bookmarks(
+            &mut out,
+            &[bookmark],
+            DEFAULT_FIELDS,
+            false,
+            &crate::config::Settings::default(),
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn given_match_info_when_rendered_then_title_line_ends_with_it() {
+        let bookmark = DisplayBookmark {
+            id: 7,
+            title: "Example".to_string(),
+            match_info: Some("(score: 0.0164) [kw] sim 0.712".to_string()),
+            ..Default::default()
+        };
+
+        let output = rendered(bookmark);
+
+        assert_eq!(
+            output.lines().next(),
+            Some("1. Example [7] (score: 0.0164) [kw] sim 0.712")
+        );
+    }
+
+    #[test]
+    fn given_no_match_info_when_rendered_then_title_line_ends_with_id() {
+        let bookmark = DisplayBookmark {
+            id: 7,
+            title: "Example".to_string(),
+            ..Default::default()
+        };
+
+        let output = rendered(bookmark);
+
+        assert_eq!(output.lines().next(), Some("1. Example [7]"));
     }
 
     #[test]

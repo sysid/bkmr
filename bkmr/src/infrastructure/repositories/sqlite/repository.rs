@@ -2812,6 +2812,48 @@ mod tests {
     }
 
     #[test]
+    fn given_concurrent_accesses_when_recorded_then_every_access_is_counted(
+    ) -> Result<(), DomainError> {
+        const THREADS: usize = 4;
+        const ACCESSES_PER_THREAD: usize = 25;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bkmr.db");
+        let repo = SqliteBookmarkRepository::from_url(db_path.to_str().unwrap())?;
+        let mut bookmark = create_test_bookmark("Busy", "https://example.com/busy", vec!["test"])?;
+        repo.add(&mut bookmark)?;
+        let id = bookmark.id.unwrap();
+
+        let repo = std::sync::Arc::new(repo);
+        let workers: Vec<_> = (0..THREADS)
+            .map(|worker| {
+                let repo = std::sync::Arc::clone(&repo);
+                std::thread::spawn(move || {
+                    for access in 0..ACCESSES_PER_THREAD {
+                        repo.record_access(id).map_err(|error| {
+                            format!("worker {worker}, access {access}: {error:?}")
+                        })?;
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        let failures: Vec<_> = workers
+            .into_iter()
+            .filter_map(|worker| worker.join().expect("access worker panicked").err())
+            .collect();
+        assert!(
+            failures.is_empty(),
+            "record_access failed:\n{}",
+            failures.join("\n")
+        );
+
+        let stored = repo.get_by_id(id)?.unwrap();
+        assert_eq!(stored.access_count as usize, THREADS * ACCESSES_PER_THREAD);
+        Ok(())
+    }
+
+    #[test]
     fn given_memory_when_saved_unchanged_then_no_history_entry() -> Result<(), DomainError> {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("bkmr.db");

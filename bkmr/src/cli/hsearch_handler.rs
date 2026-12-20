@@ -1,12 +1,13 @@
 // src/cli/hsearch_handler.rs
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 
 use crossterm::style::Stylize;
 
 use crate::cli::args::{Cli, Commands};
-use crate::cli::bookmark_commands::get_ids;
+use crate::cli::display::{lookup_embedded_ids, show_bookmarks, DisplayBookmark, DEFAULT_FIELDS};
 use crate::cli::error::{CliError, CliResult};
 use crate::cli::fzf::fzf_process;
+use crate::cli::process::process;
 use crate::config::Settings;
 use crate::domain::bookmark::Bookmark;
 use crate::domain::error_context::CliErrorContext;
@@ -54,38 +55,16 @@ fn escape_cell(text: &str) -> String {
     escaped
 }
 
-/// Bookmarks the user picked at the open prompt, by ascending ID. Checks every ID before any is
-/// opened: a typo or an ID from outside the results fails instead of being skipped.
-fn selected_bookmarks<'a>(
-    input: &str,
-    results: &'a [HybridSearchResult],
-) -> CliResult<Vec<&'a Bookmark>> {
-    if input.trim().is_empty() {
-        return Ok(vec![]);
+/// Score and origin of a hit: `[kw]` for a keyword match, `sim N.NNN` for a semantic one.
+fn match_info(result: &HybridSearchResult) -> String {
+    let mut info = format!("(score: {:.4})", result.rrf_score);
+    if result.keyword_match == Some(true) {
+        info.push_str(" [kw]");
     }
-    get_ids(input.trim().to_string())?
-        .into_iter()
-        .map(|id| {
-            results
-                .iter()
-                .find(|r| r.bookmark.id == Some(id))
-                .map(|r| &r.bookmark)
-                .ok_or_else(|| {
-                    CliError::InvalidInput(format!("Bookmark ID {} is not among the results", id))
-                })
-        })
-        .collect()
-}
-
-/// Shows where a hit came from: `[kw]` for a keyword match, `sim N.NNN` for a semantic one.
-fn match_marker(result: &HybridSearchResult) -> String {
-    let keyword = (result.keyword_match == Some(true)).then_some("[kw]".to_string());
-    let similarity = result.similarity.map(|s| format!("sim {:.3}", s));
-    [keyword, similarity]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ")
+    if let Some(similarity) = result.similarity {
+        info.push_str(&format!(" sim {:.3}", similarity));
+    }
+    info
 }
 
 #[instrument(skip(cli, services, settings), level = "debug")]
@@ -141,14 +120,14 @@ pub fn hybrid_search(cli: Cli, services: &ServiceContainer, settings: &Settings)
         }
 
         let is_piped = is_stdout_piped();
+        let bookmarks: Vec<Bookmark> = results
+            .iter()
+            .map(|result| result.bookmark.clone())
+            .collect();
 
         // JSON wins when combined with the picker: --fzf was ignored when --json
         // was set before this change, and scripts may rely on that.
         if fzf.is_fuzzy && !is_json {
-            let bookmarks: Vec<Bookmark> = results
-                .iter()
-                .map(|result| result.bookmark.clone())
-                .collect();
             fzf_process(
                 &bookmarks,
                 fzf.fzf_style.as_deref().unwrap_or("classic"),
@@ -170,54 +149,25 @@ pub fn hybrid_search(cli: Cli, services: &ServiceContainer, settings: &Settings)
                 println!("{}", piped_line(result));
             }
         } else {
-            // Interactive colored output
-            for result in &results {
-                writeln!(
-                    stderr,
-                    "{} {} [{}] (score: {:.4}) {}",
-                    result
-                        .bookmark
-                        .id
-                        .map_or("?".to_string(), |id| id.to_string())
-                        .blue(),
-                    result.bookmark.title.clone().green(),
-                    result.bookmark.formatted_tags().yellow(),
-                    format!("{:.4}", result.rrf_score).cyan(),
-                    match_marker(result).magenta()
-                )?;
-                writeln!(stderr, "  {}", result.bookmark.url)?;
-                if !result.bookmark.description.is_empty() {
-                    writeln!(stderr, "  {}", result.bookmark.description)?;
-                }
-                writeln!(stderr)?;
-            }
+            let embedded_ids = lookup_embedded_ids(&*services.bookmark_service);
+            let display_bookmarks: Vec<DisplayBookmark> = results
+                .iter()
+                .map(|result| DisplayBookmark {
+                    match_info: Some(match_info(result)),
+                    ..DisplayBookmark::from_domain(&result.bookmark, embedded_ids.as_ref())
+                })
+                .collect();
+            show_bookmarks(&display_bookmarks, DEFAULT_FIELDS, settings);
         }
 
-        writeln!(stderr, "{} bookmarks found", results.len())?;
+        eprintln!("Found {} bookmarks", results.len());
 
-        // Interactive prompt
-        if !non_interactive && !is_piped && !is_json && !results.is_empty() {
-            use crate::util::helper::confirm;
-            use std::io;
-
-            if confirm("Open bookmark(s)?") {
-                print!("Enter ID(s) to open (comma-separated): ");
-                io::stdout()
-                    .flush()
-                    .cli_context("flushing stdout after prompt")?;
-
-                let mut input = String::new();
-                io::stdin()
-                    .read_line(&mut input)
-                    .cli_context("reading user input for bookmark IDs")?;
-
-                for bookmark in selected_bookmarks(&input, &results)? {
-                    crate::cli::process::execute_bookmark_default_action(
-                        bookmark,
-                        services.action_service.clone(),
-                    )?;
-                }
-            }
+        // Unlike `search`, a single hit still prompts: the semantic search always returns the
+        // nearest bookmark, however unrelated, so running it unasked could start any script.
+        // Redirected input belongs to the caller (e.g. a `while read` loop): taking its lines as
+        // selections could start scripts too.
+        if !non_interactive && !is_piped && !is_json && io::stdin().is_terminal() {
+            process(&bookmarks, services, settings)?;
         }
     } else {
         return Err(CliError::CommandFailed(
@@ -287,54 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn given_ids_from_results_when_selecting_then_returns_those_bookmarks_by_ascending_id() {
-        let mut other = result(None, Some(true));
-        other.bookmark.id = Some(9);
-        let results = vec![other, result(None, Some(true))];
-
-        let selected = selected_bookmarks(" 9, 7 \n", &results).unwrap();
-
-        let ids: Vec<Option<i32>> = selected.iter().map(|b| b.id).collect();
-        assert_eq!(ids, vec![Some(7), Some(9)]);
-    }
-
-    #[test]
-    fn given_empty_input_when_selecting_then_nothing_is_selected() {
-        let results = vec![result(None, Some(true))];
-
-        assert!(selected_bookmarks("  \n", &results).unwrap().is_empty());
-    }
-
-    #[test]
-    fn given_non_numeric_id_when_selecting_then_error_and_nothing_is_selected() {
-        let results = vec![result(None, Some(true))];
-
-        let error = selected_bookmarks("7,abc", &results).unwrap_err();
-
-        assert!(
-            matches!(error, CliError::InvalidIdFormat(_)),
-            "got: {error:?}"
-        );
-    }
-
-    #[test]
-    fn given_id_not_among_results_when_selecting_then_error_names_the_id() {
-        let results = vec![result(None, Some(true))];
-
-        let error = selected_bookmarks("7,999", &results).unwrap_err();
-
-        assert!(matches!(error, CliError::InvalidInput(_)), "got: {error:?}");
-        assert!(error.to_string().contains("999"), "{error}");
-    }
-
-    #[test]
-    fn given_hits_when_marked_then_shows_keyword_flag_and_similarity() {
+    fn given_hits_when_described_then_shows_score_keyword_flag_and_similarity() {
         assert_eq!(
-            match_marker(&result(Some(0.7123), Some(true))),
-            "[kw] sim 0.712"
+            match_info(&result(Some(0.7123), Some(true))),
+            "(score: 0.0164) [kw] sim 0.712"
         );
-        assert_eq!(match_marker(&result(Some(0.64), Some(false))), "sim 0.640");
-        assert_eq!(match_marker(&result(None, Some(true))), "[kw]");
-        assert_eq!(match_marker(&result(None, None)), "");
+        assert_eq!(
+            match_info(&result(Some(0.64), Some(false))),
+            "(score: 0.0164) sim 0.640"
+        );
+        assert_eq!(
+            match_info(&result(None, Some(true))),
+            "(score: 0.0164) [kw]"
+        );
     }
 }

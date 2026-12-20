@@ -42,7 +42,7 @@ use std::sync::Arc;
 use tracing::{info, instrument, warn};
 
 // Helper function to get and validate IDs
-pub(crate) fn get_ids(ids: String) -> CliResult<Vec<i32>> {
+fn get_ids(ids: String) -> CliResult<Vec<i32>> {
     // ensure_int_vector(&ids.split(',').map(String::from).collect())
     //     .ok_or_else(|| CliError::InvalidIdFormat(format!("Invalid ID format: {}", ids)))
     let string_vec: Vec<String> = ids.split(',').map(|s| s.trim().to_string()).collect();

@@ -8,7 +8,7 @@ procedures. Other documents link here instead of repeating commands.
  make test                  make test-scenarios          make test-env + this document
  fast, hermetic, CI         slow, needs embedding model  human judgement
  ─────────────────────      ────────────────────────     ─────────────────────────
- unit tests (src/**)        hsearch: 9 pass/fail checks  editors: nvim, IntelliJ
+ unit tests (src/**)        hsearch: 17 pass/fail checks editors: nvim, IntelliJ
  integration (tests/**)                                  hsearch: TC-01 … TC-14
  LSP over stdio                                          image notes: IMG-01 … IMG-32
    (tests/lsp)
@@ -94,6 +94,7 @@ for pull requests. Scenario suites are not run in CI (embedding model download).
 |---|---|
 | `scripts/test/lib/seed.sh <lsp\|hsearch> <db>` | fresh database: `bkmr create-db` + `bkmr load-json` of the named dataset; `BKMR_BIN` selects the binary |
 | `scripts/test/lib/bkmr-dev` | runs bkmr with `-dd` against `$BKMR_DEV_DIR/test.db` (default `/tmp/bkmr-dev`), stderr → `lsp.log`; `BKMR_BIN` selects the binary |
+| `scripts/test/lib/tty_run.py <line> <command…>` | runs a command on a pseudo-terminal and types one line, since bkmr prompts only on a terminal |
 | `scripts/test/lsp_probe.py` | ad-hoc LSP client (uv script): `capabilities`, `complete <lang…> [--prefix]`, `list [lang]`, `get <id>` |
 
 ### Datasets
@@ -122,13 +123,13 @@ symlink points at the debug build.
 ### hsearch
 
 ```bash
-make test-scenarios                        # setup + 9 automated checks
+make test-scenarios                        # setup + 17 automated checks
 bash scripts/test/hsearch/cleanup.sh       # remove test databases
 ```
 
 `setup.sh` (re)creates `/tmp/bkmr_hsearch_test.db`; `verify.sh` checks result presence,
-`rrf_score` in JSON, ordering, tag filter, empty filter, exact mode, limit, piped output and
-`search` regression. For the manual test cases see [hsearch TC catalogue](#hsearch-tc-catalogue).
+`rrf_score` in JSON, ordering, tag filter, empty filter, exact and semantic mode, limit, piped
+output, the list and prompt on a terminal, and `search` regression. For the manual test cases see [hsearch TC catalogue](#hsearch-tc-catalogue).
 
 ## L3 — Manual procedures
 
