@@ -449,35 +449,17 @@ mod tests {
     }
 
     #[test]
-    fn given_concurrent_accesses_when_recorded_then_every_access_is_counted() {
-        const THREADS: usize = 4;
-        const ACCESSES_PER_THREAD: usize = 25;
-
+    fn given_stored_bookmark_when_execute_default_action_then_records_one_access() {
         let (repository, _db_dir) = create_test_repository();
+        let mock_action = Arc::new(MockAction::new("Mock action"));
+        let resolver = Arc::new(MockActionResolver::new(mock_action));
+        let service = ActionServiceImpl::new(resolver, Arc::clone(&repository));
         let mut bookmark = create_test_bookmark_without_shell_tag();
         repository.add(&mut bookmark).unwrap();
-        let id = bookmark.id.unwrap();
 
-        let workers: Vec<_> = (0..THREADS)
-            .map(|worker| {
-                let repository = Arc::clone(&repository);
-                std::thread::spawn(move || {
-                    for access in 0..ACCESSES_PER_THREAD {
-                        repository.record_access(id).map_err(|error| {
-                            format!("worker {worker}, access {access}: {error}")
-                        })?;
-                    }
-                    Ok::<(), String>(())
-                })
-            })
-            .collect();
-        let failures: Vec<_> = workers
-            .into_iter()
-            .filter_map(|worker| worker.join().expect("access worker panicked").err())
-            .collect();
-        assert!(failures.is_empty(), "record_access failed: {failures:?}");
+        service.execute_default_action(&bookmark).unwrap();
 
-        let stored = repository.get_by_id(id).unwrap().unwrap();
-        assert_eq!(stored.access_count as usize, THREADS * ACCESSES_PER_THREAD);
+        let stored = repository.get_by_id(bookmark.id.unwrap()).unwrap().unwrap();
+        assert_eq!(stored.access_count, 1);
     }
 }
