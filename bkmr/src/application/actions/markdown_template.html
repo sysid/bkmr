@@ -259,6 +259,18 @@
             overflow-wrap: normal;
         }
 
+        /* Mermaid diagrams: drawn on the page, not in a code box */
+        pre.mermaid {
+            background-color: transparent;
+            text-align: center;
+        }
+
+        /* The highlight.js theme loads later and draws its own box inside ours: outrank it */
+        .main-content pre code.hljs {
+            padding: 0;
+            background-color: transparent;
+        }
+
         /* Syntax highlighting classes */
         .hljs-keyword { color: #cf222e; }
         .hljs-built_in { color: #e36209; }
@@ -392,7 +404,8 @@
         });
     </script>
     <!-- Highlight.js for code syntax highlighting -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github.min.css">
+    <link rel="stylesheet" media="(prefers-color-scheme: light)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github.min.css">
+    <link rel="stylesheet" media="(prefers-color-scheme: dark)" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github-dark.min.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/languages/rust.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/languages/java.min.js"></script>
@@ -406,7 +419,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/languages/sql.min.js"></script>
     <script>
         document.addEventListener('DOMContentLoaded', (event) => {
-            document.querySelectorAll('pre code').forEach((block) => {
+            document.querySelectorAll('pre code:not(.language-mermaid)').forEach((block) => {
                 hljs.highlightBlock(block);
             });
 
@@ -493,12 +506,49 @@
                     if (!tocSidebar.classList.contains('hidden')) {
                         mainContent.classList.add('toc-visible');
                     }
-                } else {
+                } else if (tocSidebar) {
                     tocSidebar.classList.remove('hidden');
                     mainContent.classList.remove('toc-visible');
                 }
             });
         });
+    </script>
+    <!-- Mermaid for diagrams: loaded only by pages that have one, the library is large -->
+    <script type="module">
+        const diagrams = document.querySelectorAll('pre > code.language-mermaid');
+        if (diagrams.length > 0) {
+            // Offline the import fails and the page keeps showing the diagram source
+            const { default: mermaid } =
+                await import('https://cdn.jsdelivr.net/npm/mermaid@12.3.0/dist/mermaid.esm.min.mjs');
+            const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            mermaid.initialize({
+                startOnLoad: false,
+                theme: dark ? 'dark' : 'default',
+                suppressErrorRendering: true,
+                // Above its limit mermaid draws an error box instead of failing, and the source is lost
+                maxTextSize: Number.MAX_SAFE_INTEGER
+            });
+            // Not mermaid.run(): it empties the element first, so a diagram with a syntax error
+            // would leave a blank instead of its source
+            for (const [index, code] of diagrams.entries()) {
+                // Drawn next to the source, in the content column: gantt takes its width from there
+                const source = code.parentElement;
+                const drawing = document.createElement('pre');
+                drawing.className = 'mermaid';
+                source.after(drawing);
+                try {
+                    // render() deletes the element that has this ID; heading IDs have no underscore
+                    const { svg, bindFunctions } =
+                        await mermaid.render(`bkmr_diagram_${index}`, code.textContent, drawing);
+                    drawing.innerHTML = svg;
+                    bindFunctions?.(drawing);
+                    source.remove();
+                } catch (error) {
+                    drawing.remove();
+                    console.error('Mermaid diagram not drawn:', error);
+                }
+            }
+        }
     </script>
 </head>
 <body>

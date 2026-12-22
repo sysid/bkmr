@@ -638,6 +638,102 @@ mod tests {
     }
 
     #[test]
+    fn given_code_block_when_rendered_then_highlight_theme_follows_the_color_scheme() {
+        // Arrange
+        let action = MarkdownAction::new(no_blobs());
+        let note = md_note("```rust\nfn main() {}\n```\n");
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: each theme applies in its own scheme only, so the light one cannot leak into dark
+        let html = fs::read_to_string(page).unwrap();
+        assert!(
+            html.contains("media=\"(prefers-color-scheme: light)\" href=\"https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github.min.css\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("media=\"(prefers-color-scheme: dark)\" href=\"https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github-dark.min.css\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn given_mermaid_fence_when_rendered_then_page_draws_it_instead_of_highlighting_it() {
+        // Arrange: `{{}}` is a hexagon node in mermaid and must not be read as a template
+        let action = MarkdownAction::new(no_blobs());
+        let note = md_note("# Flow\n\n```mermaid\ngraph TD\n  A{{start}} --> B\n```\n");
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: the diagram source arrives intact, escaped, where the page script looks for it
+        let html = fs::read_to_string(page).unwrap();
+        assert!(
+            html.contains(
+                "<pre><code class=\"language-mermaid\">graph TD\n  A{{start}} --&gt; B\n</code></pre>"
+            ),
+            "{html}"
+        );
+        // Assert: the page loads mermaid, and highlight.js leaves the diagram source alone
+        assert!(html.contains("mermaid.esm.min.mjs"), "{html}");
+        assert!(
+            html.contains("querySelectorAll('pre code:not(.language-mermaid)')"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn given_headings_named_mermaid_when_rendered_then_no_diagram_id_can_equal_a_heading_id() {
+        // Arrange: mermaid.render(id) deletes the element that already has this ID
+        let action = MarkdownAction::new(no_blobs());
+        let note = md_note(
+            "## Mermaid\n\n## Mermaid\n\n## bkmr_diagram_0\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: heading IDs never contain an underscore, diagram IDs always do
+        let html = fs::read_to_string(page).unwrap();
+        assert!(html.contains("<h2 id=\"mermaid-1\">"), "{html}");
+        assert!(html.contains("<h2 id=\"bkmr-diagram-0\">"), "{html}");
+        assert!(
+            html.contains("mermaid.render(`bkmr_diagram_${index}`"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn given_mermaid_fence_when_rendered_then_drawing_has_column_width_links_and_no_size_limit() {
+        // Arrange
+        let action = MarkdownAction::new(no_blobs());
+        let note = md_note("```mermaid\ngraph TD\n  A --> B\n```\n");
+        let dir = tempfile::tempdir().unwrap();
+
+        // Act
+        let page = action.render_to_dir(&note, dir.path()).unwrap();
+
+        // Assert: only the wiring is visible from here, the drawing itself needs a browser
+        let html = fs::read_to_string(page).unwrap();
+        assert!(
+            html.contains("code.textContent, drawing)"),
+            "laid out inside the content column: {html}"
+        );
+        assert!(
+            html.contains("bindFunctions?.(drawing)"),
+            "gantt links and tooltips work: {html}"
+        );
+        assert!(
+            html.contains("maxTextSize: Number.MAX_SAFE_INTEGER"),
+            "a large diagram is not replaced by an error box: {html}"
+        );
+    }
+
+    #[test]
     fn given_reference_to_image_not_stored_when_rendered_then_renders_the_rest_without_failing() {
         // Arrange: database edited outside bkmr
         let action = MarkdownAction::new(no_blobs());
