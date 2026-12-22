@@ -278,6 +278,17 @@ lint:  ## lint and fix
 	BKMR_DB_URL=../db/bkmr.db pushd $(pkg_src) && cargo clippy --fix  -- -A unused_imports  # avoid errors
 	BKMR_DB_URL=../db/bkmr.db pushd $(pkg_src) && cargo fix --lib -p bkmr --tests
 
+# The page loads Mermaid from a CDN, so its version is a literal in the template. mmdlint pins the version
+# GitHub renders with; using the same one means a diagram that passes mmdlint is also drawn here.
+.PHONY: update-mermaid
+update-mermaid:  ## use the Mermaid version mmdlint pins on main (needs network)
+	@VERSION=$$(curl -fsSL https://raw.githubusercontent.com/sysid/mmdlint/main/package.json \
+		| sed -nE 's/.*"mermaid": "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p'); \
+	[ -n "$$VERSION" ] || { echo "Cannot read an exact Mermaid version from mmdlint's package.json"; exit 1; }; \
+	VERSION="$$VERSION" perl -pi -e 's#(/npm/mermaid\@)[^/]+#$$1$$ENV{VERSION}#' \
+		$(pkg_src)/src/application/actions/markdown_template.html; \
+	grep -o 'npm/mermaid@[^/]*' $(pkg_src)/src/application/actions/markdown_template.html
+
 .PHONY: doc
 doc:  ## doc
 	@rustup doc --std
