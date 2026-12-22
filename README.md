@@ -7,7 +7,7 @@
 
 > Store anything, find it by meaning, act on it instantly.
 
-# Beyond Bookmarks and Snippets: Knowledge Management for Humans and Agents
+# Knowledge Management for Humans and Agents
 
 `bkmr` - [crate of the week 482](https://this-week-in-rust.org/blog/2023/02/15/this-week-in-rust-482/) - memories, bookmarks, snippets, text - search it, invoke it!
 
@@ -30,6 +30,7 @@
 - **Fast**: 20x faster than similar Python tools
 - **Automation-ready**: Programmatic CLI with `--json`, `--np`, `--stdout` for pipelines and integrations
 - **[Editor Integration](https://github.com/sysid/bkmr/wiki/Editor-Integration)**: Built-in LSP server
+- **Direct**: Clean CLI for agents and humans, no unnecessary MCP, etc.
 
 ## Agent Memory and Skill
 
