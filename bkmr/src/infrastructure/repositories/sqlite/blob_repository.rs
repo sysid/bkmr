@@ -2,7 +2,7 @@
 //! The `blobs` table. The same struct as the bookmark repository, so that reference checks and
 //! collection can run inside the transactions that write bookmarks and history.
 
-use crate::domain::blob::{blob_refs, sha256_hex, Blob, BlobStats, MimeCount};
+use crate::domain::blob::{blob_refs, sha256_hex, Blob, BlobInfo, BlobStats, MimeCount};
 use crate::domain::error::DomainResult;
 use crate::domain::repositories::blob_repository::BlobRepository;
 use crate::infrastructure::repositories::sqlite::error::{SqliteRepositoryError, SqliteResult};
@@ -79,6 +79,18 @@ pub(super) fn collect_unreferenced(
     .bind::<diesel::sql_types::Text, _>(released)
     .bind::<diesel::sql_types::Text, _>(UNUSED_GRACE)
     .execute(conn)
+}
+
+#[derive(QueryableByName)]
+struct InfoRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    sha256: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    mime: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    size: i64,
+    #[diesel(sql_type = diesel::sql_types::Timestamp)]
+    created_at: chrono::NaiveDateTime,
 }
 
 #[derive(QueryableByName)]
@@ -177,6 +189,26 @@ impl BlobRepository for SqliteBookmarkRepository {
             mime,
             data,
         }))
+    }
+
+    fn list(&self) -> DomainResult<Vec<BlobInfo>> {
+        let mut conn = self.get_connection()?;
+        // sha256 makes the order of equally large images stable
+        let rows = diesel::sql_query(
+            "SELECT sha256, mime, length(data) AS size, created_at
+             FROM blobs ORDER BY size DESC, sha256",
+        )
+        .load::<InfoRow>(&mut conn)
+        .map_err(SqliteRepositoryError::DatabaseError)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| BlobInfo {
+                sha256: row.sha256,
+                mime: row.mime,
+                size: row.size as u64,
+                created_at: row.created_at.and_utc(),
+            })
+            .collect())
     }
 
     fn missing(&self, shas: &[String]) -> DomainResult<Vec<String>> {

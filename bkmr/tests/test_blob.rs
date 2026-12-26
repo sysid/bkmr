@@ -1,5 +1,5 @@
-//! `bkmr blob put|get`, run as the binary: stdout must carry nothing but the reference or the
-//! bytes, so `ref=$(bkmr blob put …)` and `bkmr blob get … > x.webp` work.
+//! `bkmr blob put|get|list`, run as the binary: stdout must carry nothing but the reference, the
+//! bytes or the list, so `ref=$(bkmr blob put …)` and `bkmr blob get … > x.webp` work.
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use predicates::prelude::*;
@@ -204,6 +204,73 @@ fn given_missing_file_when_blob_put_then_exits_1_naming_it() {
         .code(1)
         .stdout("")
         .stderr(predicate::str::contains("no-such.webp"));
+}
+
+#[test]
+fn given_images_of_different_size_when_blob_list_then_prints_one_tab_separated_line_each_largest_first(
+) {
+    // Arrange: the small image is stored first, so the order cannot come from insertion
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    let small = webp("small");
+    let mut large = b"\x89PNG\r\n\x1a\n".to_vec();
+    large.resize(5000, 7);
+    put_file(&db, &write_file(&dir, "small.webp", &small));
+    put_file(&db, &write_file(&dir, "large.png", &large));
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE blobs SET created_at = '2026-01-02 03:04:05'", [])
+        .unwrap();
+
+    // Act + Assert: bytes, MIME type, time stored, sha256
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "list"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "5000\timage/png\t2026-01-02 03:04:05\t{}\n{}\timage/webp\t2026-01-02 03:04:05\t{}\n",
+            sha256_hex(&large),
+            small.len(),
+            sha256_hex(&small),
+        ));
+}
+
+#[test]
+fn given_no_images_when_blob_list_then_prints_nothing_and_succeeds() {
+    // Arrange
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+
+    // Act + Assert
+    cargo_bin_cmd!("bkmr")
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "list"])
+        .assert()
+        .success()
+        .stdout("");
+}
+
+#[test]
+fn given_reader_that_stops_early_when_blob_list_then_ends_without_an_error() {
+    // Arrange: `bkmr blob list | head -1` closes the pipe while lines are still to come
+    let dir = TempDir::new().unwrap();
+    let db = create_db(&dir);
+    put_file(&db, &write_file(&dir, "shot.webp", &webp("piped")));
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+
+    // Act
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("bkmr"))
+        .env("BKMR_DB_URL", &db)
+        .args(["blob", "list"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+
+    // Assert
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
 
 #[test]

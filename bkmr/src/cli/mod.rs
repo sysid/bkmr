@@ -83,6 +83,7 @@ pub fn execute_command_with_services(
                 blob_commands::put(&source, services.blob_service.clone())
             }
             BlobCommands::Get { sha } => blob_commands::get(&sha, services.blob_service.clone()),
+            BlobCommands::List => blob_commands::list(services.blob_service.clone()),
         },
         // main.rs handles these before any database is opened; reaching here is a dispatch bug.
         Some(Commands::CreateDb { .. } | Commands::Completion { .. } | Commands::Skill { .. }) => {
