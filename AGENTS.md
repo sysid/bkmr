@@ -11,7 +11,7 @@ injection.
 - `make test` — full suite incl. LSP; sets `BKMR_DB_URL` and forces single-threaded. Use this before reporting success.
 - Single test: `env RUST_LOG=error BKMR_DB_URL=../db/bkmr.db cargo test --manifest-path bkmr/Cargo.toml <name> -- --test-threads=1 --nocapture`
 - `make lint` (clippy --fix + cargo fix), `make format` (cargo fmt).
-- `make bump-patch|minor|major`, `make rc-patch|minor|major`, `make bump-rc` and `make release` bump the version AND tag, push and create a GitHub release — never run them unasked.
+- `make bump-patch|minor|major`, `make rc-patch|minor|major`, `make bump-rc` and `make bump-final` push a branch and open a release PR; `make release` tags its merge commit, which publishes to PyPI and Homebrew; `make upload` publishes to crates.io — never run them unasked. Never push a `v*` tag by hand.
 - `TESTING.md` is the single source for testing (levels, fixtures, scenario suites, manual editor tests); link to it, don't repeat it.
 - Helper scripts live in `scripts/` (`tools/` for users, `test/` for developers) and follow `scripts/README.md`: shareable (no personal paths or names), one test file per tool, `make test-scripts`.
 
