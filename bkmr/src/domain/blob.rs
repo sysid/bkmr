@@ -5,6 +5,8 @@
 //! images, and history keeps them alive by keeping the text. Only lower-case 64-hex after the
 //! prefix is a reference, so collection can find it with a plain substring match.
 
+use chrono::{DateTime, Utc};
+
 /// Prefix of a blob reference in bookmark content
 pub const REF_PREFIX: &str = "bkmr-blob:";
 
@@ -17,6 +19,16 @@ pub struct Blob {
     pub sha256: String,
     pub mime: String,
     pub data: Vec<u8>,
+}
+
+/// A stored image without its bytes, for `bkmr blob list`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobInfo {
+    pub sha256: String,
+    pub mime: String,
+    /// Size of the image in bytes: what the file has on disk, and what `[blobs] max_size` limits
+    pub size: u64,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Stored images of one MIME type, for `bkmr info`

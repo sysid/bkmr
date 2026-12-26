@@ -564,7 +564,7 @@ fn split_marker<'a>(text: &'a str, marker: &str) -> (&'a str, &'a str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::blob::{sha256_hex, Blob};
+    use crate::domain::blob::{sha256_hex, Blob, BlobInfo};
 
     /// Blobs served from memory: rendering only reads them
     #[derive(Debug, Default)]
@@ -577,6 +577,10 @@ mod tests {
 
         fn get(&self, sha: &str) -> DomainResult<Option<Blob>> {
             Ok(self.0.iter().find(|blob| blob.sha256 == sha).cloned())
+        }
+
+        fn list(&self) -> DomainResult<Vec<BlobInfo>> {
+            unimplemented!("rendering does not list")
         }
 
         fn missing(&self, _shas: &[String]) -> DomainResult<Vec<String>> {

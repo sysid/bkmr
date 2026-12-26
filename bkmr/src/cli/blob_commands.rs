@@ -1,10 +1,10 @@
 // bkmr/src/cli/blob_commands.rs
-//! `bkmr blob put|get`. stdout carries only the reference or only the bytes, so the commands
-//! compose in shell pipelines; every message goes to stderr.
+//! `bkmr blob put|get|list`. stdout carries only the reference, the bytes or the list, so the
+//! commands compose in shell pipelines; every message goes to stderr.
 
 use crate::application::services::blob_service::BlobService;
 use crate::cli::error::{CliError, CliResult};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 
 /// Store the image in `source` (a path, or `-` for stdin) and print its reference
@@ -34,4 +34,31 @@ pub fn get(sha: &str, blob_service: Arc<dyn BlobService>) -> CliResult<()> {
         .write_all(&blob.data)
         .and_then(|()| stdout.flush())
         .map_err(|e| CliError::CommandFailed(format!("cannot write the image: {e}")))
+}
+
+/// Print one tab-separated line per stored image, largest first: bytes, MIME type, time stored
+/// (UTC), sha256
+pub fn list(blob_service: Arc<dyn BlobService>) -> CliResult<()> {
+    let mut stdout = std::io::stdout().lock();
+    for blob in blob_service.list()? {
+        let line = writeln!(
+            stdout,
+            "{}\t{}\t{}\t{}",
+            blob.size,
+            blob.mime,
+            blob.created_at.format("%Y-%m-%d %H:%M:%S"),
+            blob.sha256
+        );
+        match line {
+            Ok(()) => {}
+            // The reader has what it wanted: `bkmr blob list | head`
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => {
+                return Err(CliError::CommandFailed(format!(
+                    "cannot write the list: {e}"
+                )))
+            }
+        }
+    }
+    Ok(())
 }

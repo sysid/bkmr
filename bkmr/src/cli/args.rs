@@ -597,7 +597,7 @@ Exit codes:
         #[command(subcommand)]
         command: SkillCommands,
     },
-    /// Store and read images that markdown notes reference as bkmr-blob:<sha256>
+    /// Store, read and list images that markdown notes reference as bkmr-blob:<sha256>
     Blob {
         #[command(subcommand)]
         command: BlobCommands,
@@ -635,6 +635,22 @@ Exit codes:
         /// The sha256 (64 lower-case hex), bare or as bkmr-blob:<sha256>
         sha: String,
     },
+    /// List the stored images with their size, largest first
+    #[command(after_help = "One line per image, tab-separated, no header:
+  bytes, MIME type, time stored (UTC), sha256
+
+bytes is the size of the image file, the number [blobs] max_size limits. bkmr info shows the
+totals.
+
+Examples:
+  bkmr blob list | head -5                             # the five largest
+  bkmr search \"$(bkmr blob list | head -1 | cut -f4)\"   # the notes showing the largest
+
+Exit codes:
+  0    images listed, or none stored
+  1    the database could not be read
+  64   invalid arguments")]
+    List,
 }
 
 #[derive(Subcommand, Clone)]

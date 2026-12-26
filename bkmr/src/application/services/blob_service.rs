@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use crate::application::error::{ApplicationError, ApplicationResult};
-use crate::domain::blob::{parse_sha, sniff_image_mime, Blob, REF_PREFIX};
+use crate::domain::blob::{parse_sha, sniff_image_mime, Blob, BlobInfo, REF_PREFIX};
 use crate::domain::error_context::ApplicationErrorContext;
 use crate::domain::repositories::blob_repository::BlobRepository;
 use tracing::instrument;
@@ -17,6 +17,9 @@ pub trait BlobService: Send + Sync {
 
     /// The stored image under a bare sha or a full reference
     fn get(&self, sha_or_ref: &str) -> ApplicationResult<Blob>;
+
+    /// Every stored image without its bytes, largest first
+    fn list(&self) -> ApplicationResult<Vec<BlobInfo>>;
 }
 
 #[derive(Debug)]
@@ -76,6 +79,11 @@ impl BlobService for BlobServiceImpl {
             .get(&sha)
             .app_context("reading image")?
             .ok_or_else(|| ApplicationError::Other(format!("No image stored under {sha}")))
+    }
+
+    #[instrument(skip(self), level = "debug")]
+    fn list(&self) -> ApplicationResult<Vec<BlobInfo>> {
+        self.repository.list().app_context("listing images")
     }
 }
 

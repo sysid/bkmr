@@ -39,7 +39,7 @@ Infrastructure → Domain → Application → CLI / LSP → exit code
 Exit codes are a contract for scripts. `CliError::exit_code()` maps errors to codes, and
 `bkmr/tests/test_main.rs` tests them (`skill install`: `bkmr/tests/test_skill.rs`; `blob`:
 `bkmr/tests/test_blob.rs`). `bkmr --help` repeats the table, and `delete`, `restore`, `backfill`,
-`import-files`, `skill install`, `blob put` and `blob get` list their codes in
+`import-files`, `skill install`, `blob put`, `blob get` and `blob list` list their codes in
 their own help; keep `bkmr/src/cli/args.rs` in sync when a
 code changes.
 

@@ -284,6 +284,7 @@ nid() { bkmr search --np --json "" | jq -r --arg t "$1" '.[] | select(.title==$t
 | IMG-08 unknown sha | `bkmr blob get "$Z"; echo "exit=$?"` | stderr names the sha; stdout empty; `exit=1` |
 | IMG-09 not a sha | `bkmr blob get ABC; echo "exit=$?"` | stderr names `'ABC'`; `exit=1` |
 | IMG-10 defaults | `bkmr --generate-config \| grep -A1 '^\[blobs\]'; bkmr blob put --help \| tail -4` | `max_size = 65536`; help ends with the exit codes 0, 1, 64 |
+| IMG-10a list | `bkmr blob put "$T/c.png" >/dev/null; bkmr blob list; wc -c < "$T/a.png"; bkmr blob list \| head -1 \| cut -f4` | one tab-separated line per image (bytes, MIME type, UTC time, sha), largest first; the bytes of `a` equal `wc -c`; the last command prints one sha and no error |
 
 **Notes and `open`** (FR-006, FR-007)
 
