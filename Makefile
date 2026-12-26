@@ -7,7 +7,7 @@ BINPREFIX ?= "$(PREFIX)/bin"
 
 VERSION       = $(shell cat VERSION)
 # The one rule for "release candidate or final" (SemVer: a pre-release contains "-", e.g.
-# 8.12.0-rc.1). Non-empty for an RC. Used by create-release and by the release-target guards.
+# 8.12.0-rc.1). Non-empty for an RC. Used by release and by the release-target guards.
 IS_RC         = $(findstring -,$(VERSION))
 
 SHELL	= bash
@@ -119,11 +119,14 @@ generate-ci:  ## generate-ci
 	maturin generate-ci github --platform macos --platform linux -m bkmr/Cargo.toml
 
 .PHONY: upload
-# A crates.io version is permanent (yank only), so release candidates stay off it.
-upload: rc_hint = release candidates are not published to crates.io; upload the final version after 'make release'.
+# A crates.io version is permanent (yank only), so release candidates stay off it, and only the
+# tagged commit is published: main may be ahead of it.
+upload: rc_hint = release candidates are not published to crates.io; upload the final version after 'make bump-final'.
 upload: require-final  ## Publish to crates.io
-	@test -n "$$CARGO_REGISTRY_TOKEN" || { echo "Error: CARGO_REGISTRY_TOKEN not set"; exit 1; }
-	cd $(pkg_src) && cargo publish
+	git fetch --tags origin
+	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse "v$(VERSION)^{commit}")" || { \
+		echo "HEAD is not v$(VERSION): git switch --detach v$(VERSION)" >&2; exit 1; }
+	cd $(pkg_src) && cargo publish --locked
 	# pushd $(pkg_src) && cargo release publish --execute
 
 
@@ -171,60 +174,71 @@ uninstall:  ## uninstall
 	-@test -f ~/bin/$(BINARY) && rm -v ~/bin/$(BINARY)
 	rm -vf ~/.bash_completions/bkmr
 
-.PHONY: bump-major
-bump-major:  require-final check-github-token  ## bump-major, tag and push
-	bump-my-version bump --commit --tag major
-	git push
-	git push --tags
-	@$(MAKE) create-release
+# gh and cargo read their tokens from the keychain. An exported token would take precedence (gh)
+# and is readable by every process started from that shell, so it is not passed on.
+unexport GITHUB_TOKEN GH_TOKEN CARGO_REGISTRY_TOKEN
 
-.PHONY: bump-minor
-bump-minor:  require-final check-github-token  ## bump-minor, tag and push
-	bump-my-version bump --commit --tag minor
-	git push
-	git push --tags
-	@$(MAKE) create-release
+# The version each target moves to. "=": evaluated after update-main has pulled VERSION.
+bump-major bump-minor bump-patch: NEW = $(shell bump-my-version show --increment $(@:bump-%=%) new_version)
+rc-major rc-minor rc-patch:       NEW = $(shell bump-my-version show --increment $(@:rc-%=%) new_version)-rc.1
+bump-rc:                          NEW = $(shell bump-my-version show --increment rc new_version)
+bump-final:                       NEW = $(firstword $(subst -, ,$(VERSION)))
 
-.PHONY: bump-patch
-bump-patch:  require-final check-github-token  ## bump-patch, tag and push
-	bump-my-version bump --commit --tag patch
-	git push
-	git push --tags
-	@$(MAKE) create-release
+.PHONY: bump-major bump-minor bump-patch rc-major rc-minor rc-patch bump-rc bump-final
+bump-major:  ## open a release PR for X+1.0.0
+bump-minor:  ## open a release PR for X.Y+1.0
+bump-patch:  ## open a release PR for X.Y.Z+1
+rc-major:  ## open a release PR for candidate X+1.0.0-rc.1
+rc-minor:  ## open a release PR for candidate X.Y+1.0-rc.1
+rc-patch:  ## open a release PR for candidate X.Y.Z+1-rc.1
+bump-rc:  ## open a release PR for the next candidate X.Y.Z-rc.N+1
+bump-final:  ## open a release PR that turns candidate X.Y.Z-rc.N into X.Y.Z
 
-# Release candidates, opt-in: rc-* enters X.Y.Z-rc.1, bump-rc makes rc.N+1, release leaves the
-# RC as X.Y.Z. A pre-release is not GitHub's "latest", so homebrew-core does not pick it up.
-.PHONY: rc-major rc-minor rc-patch
-rc-major:  ## start release candidate X+1.0.0-rc.1, tag and push
-rc-minor:  ## start release candidate X.Y+1.0-rc.1, tag and push
-rc-patch:  ## start release candidate X.Y.Z+1-rc.1, tag and push
-rc-major rc-minor rc-patch: require-final check-github-token
-	bump-my-version bump --commit --tag --new-version "$$(bump-my-version show --increment $(@:rc-%=%) new_version)-rc.1"
-	git push
-	git push --tags
-	@$(MAKE) create-release
-
-.PHONY: bump-rc
+bump-major bump-minor bump-patch rc-major rc-minor rc-patch: update-main require-final
+bump-rc bump-final: update-main require-rc
 bump-rc: final_hint = start a release candidate with 'make rc-patch|rc-minor|rc-major'.
-bump-rc: require-rc check-github-token  ## next release candidate X.Y.Z-rc.N+1, tag and push
-	bump-my-version bump --commit --tag rc
-	git push
-	git push --tags
-	@$(MAKE) create-release
+bump-final: final_hint = no candidate to finish; use 'make bump-patch|bump-minor|bump-major'.
 
+# Never push a tag here: a v* tag starts the PyPI upload, before the PR is merged.
+bump-major bump-minor bump-patch rc-major rc-minor rc-patch bump-rc bump-final:
+	git switch -c "release/v$(NEW)"
+	bump-my-version bump --commit --no-tag --new-version "$(NEW)"
+	git push -u origin HEAD
+	gh pr create --base main --fill
+
+.PHONY: update-main
+update-main:
+	@git diff --quiet HEAD || { echo "commit or stash your changes first" >&2; exit 1; }
+	git switch main
+	git pull --ff-only
+
+# Tag the merge commit of the release PR, not HEAD: another PR may have been merged after the
+# bump, and its changes belong in the next release.
+# Tag only after a green Test run: the tag starts the PyPI upload and the GitHub release moves
+# Homebrew. Neither can be taken back.
+# SKIP_CHECK=1 is for a red or waiting run that says nothing about the code, e.g. GitHub had no
+# macOS runner. The merged PR stays mandatory.
 .PHONY: release
-release: final_hint = no candidate to release; use 'make bump-patch|bump-minor|bump-major'.
-release: require-rc check-github-token  ## release the current candidate X.Y.Z-rc.N as X.Y.Z, tag and push
-	bump-my-version bump --commit --tag --new-version "$(firstword $(subst -, ,$(VERSION)))"
-	git push
-	git push --tags
-	@$(MAKE) create-release
+release: update-main  ## after the merge: tag the PR's merge commit (SKIP_CHECK=1: even if Test is not green)
+	@v="v$(VERSION)"; \
+	sha="$$(gh pr view "release/$$v" --json mergeCommit --jq '.mergeCommit.oid // empty')"; \
+	test -n "$$sha" || { echo "release/$$v is not merged" >&2; exit 1; }; \
+	run="$$(gh run list --workflow test.yml --commit "$$sha" --event push --limit 1 \
+		--json conclusion,url \
+		--jq '.[] | (if .conclusion == "" then "pending" else .conclusion end) + " " + .url')"; \
+	if test "$${run%% *}" != success; then \
+		echo "Test on $$sha is not green: $${run:-no run found}" >&2; \
+		test "$(SKIP_CHECK)" = 1 || { \
+			echo "no macOS runner? re-run it, or: make release SKIP_CHECK=1" >&2; exit 1; }; \
+		echo "SKIP_CHECK=1: releasing $$v anyway" >&2; \
+	fi; \
+	gh release create "$$v" --target "$$sha" --generate-notes $(if $(IS_RC),--prerelease,--latest)
 
 # Guards, as prerequisites so they stop make before anything changes. A bump-* on an RC would
 # silently abandon it (8.12.0-rc.1 -> 8.12.1); bump-rc on a final version would make 8.11.3-rc.1.
-# rc_hint and final_hint say what to do instead. upload, bump-rc and release set their own as
+# rc_hint and final_hint say what to do instead. upload, bump-rc and bump-final set their own as
 # target-specific variables, which the guard inherits as their prerequisite.
-rc_hint = use 'make bump-rc' for the next candidate or 'make release' to release it.
+rc_hint = use 'make bump-rc' for the next candidate or 'make bump-final' to finish it.
 
 .PHONY: require-final
 require-final:
@@ -239,34 +253,6 @@ require-rc:
 		echo "VERSION $(VERSION) is final: $(final_hint)" >&2; \
 		exit 1; \
 	fi
-
-.PHONY: create-release
-create-release: check-github-token  ## create a release on GitHub via the gh cli
-	@if ! command -v gh &>/dev/null; then \
-		echo "You do not have the GitHub CLI (gh) installed. Please create the release manually."; \
-		exit 1; \
-	else \
-		echo "Creating GitHub release for v$(VERSION)"; \
-		gh release create "v$(VERSION)" --generate-notes $(if $(IS_RC),--prerelease,--latest); \
-	fi
-
-.PHONY: check-github-token
-check-github-token:  ## Check if GITHUB_TOKEN is set
-	@if [ -z "$$GITHUB_TOKEN" ]; then \
-		echo "GITHUB_TOKEN is not set. Please export your GitHub token before running this command."; \
-		exit 1; \
-	fi
-	@echo "GITHUB_TOKEN is set"
-	#@$(MAKE) fix-version  # not working: rustrover deleay
-
-
-.PHONY: fix-version
-fix-version: check-github-token  ## fix-version of Cargo.toml, re-connect with HEAD
-	git add bkmr/Cargo.lock
-	git commit --amend --no-edit
-	git tag -f "v$(VERSION)"
-	git push --force-with-lease
-	git push --tags --force
 
 .PHONY: format
 format:  ## format

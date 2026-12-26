@@ -46,15 +46,54 @@ the wiki's [Development](https://github.com/sysid/bkmr/wiki/Development) page.
 
 ## Releases (maintainers)
 
-Versions follow [Semantic Versioning](https://semver.org/). To release, run one of:
+Versions follow [Semantic Versioning](https://semver.org/). A release takes two commands with a
+merge in between:
 
-```bash
-make bump-patch   # or bump-minor, bump-major
+```text
+make bump-patch   # or bump-minor, bump-major: opens the PR release/vX.Y.Z
+  (merge the PR, wait for Test on main)
+make release      # tags the merge commit and creates the GitHub release
+make upload       # crates.io
 ```
 
-This runs immediately and is visible to everyone: it bumps `VERSION`, `pyproject.toml`,
-`bkmr/Cargo.toml` and `bkmr/Cargo.lock` in one commit, tags it, pushes, and creates a GitHub
-release with generated notes. It needs `bump-my-version`, `gh` and `GITHUB_TOKEN`.
+- `make bump-*` updates `VERSION`, `pyproject.toml`, `bkmr/Cargo.toml` and `bkmr/Cargo.lock` in one
+  commit on top of the current `main`. It creates no tag.
+- `make release` is visible to everyone and cannot be taken back: the tag publishes the wheels to
+  PyPI, and Homebrew picks up the GitHub release. It therefore refuses unless Test is green on the
+  merge commit. **Never push a `v*` tag by hand.**
+- `make upload` publishes only the tagged commit. If `main` is already ahead, it says how to get
+  there.
+
+### When Test is not green
+
+GitHub often has no free macOS runner. Test is then red although the code is fine; the run says
+"The job was not acquired by Runner". Look at the run that `make release` prints, then either re-run
+it or release anyway:
+
+```bash
+gh run rerun <run-id> --failed
+make release SKIP_CHECK=1
+```
+
+Before you skip the check, run what CI could not, on the merge commit and on a Mac: `make test` and
+`cargo build --release --locked --manifest-path bkmr/Cargo.toml`. The PyPI upload needs a macOS
+runner too; if its workflow fails for the same reason, re-run its failed jobs later.
+
+### Setup
+
+You need `bump-my-version`, `gh` and, for crates.io, Cargo's keychain login. No token has to be
+exported; the Makefile ignores `GITHUB_TOKEN`, `GH_TOKEN` and `CARGO_REGISTRY_TOKEN`.
+
+- GitHub: `gh auth login` stores its token in the system keychain.
+- crates.io: add this to `~/.cargo/config.toml`, then run `cargo login` and paste the token at the
+  prompt. On Linux, use `cargo:libsecret`.
+
+  ```toml
+  [registry]
+  global-credential-providers = ["cargo:macos-keychain"]
+  ```
+
+  This applies to all your crates: Cargo then ignores an exported `CARGO_REGISTRY_TOKEN`.
 
 ### Release candidates (optional)
 
@@ -62,12 +101,14 @@ To try a version before Homebrew picks it up, release a candidate `X.Y.Z-rc.N` f
 
 ```text
 make rc-minor     8.11.3      → 8.12.0-rc.1   or rc-patch, rc-major
-  (try it; fix on main)
+  (merge, make release, try it; fix on main)
 make bump-rc      8.12.0-rc.1 → 8.12.0-rc.2
-make release      8.12.0-rc.2 → 8.12.0        the final release
+  (merge, make release)
+make bump-final   8.12.0-rc.2 → 8.12.0        the final version
+  (merge, make release)
 ```
 
-Each step is a commit, a tag, a push and a GitHub release, as above. A version containing `-` is
+Each step is a release PR followed by `make release`, as above. A version containing `-` is
 released as a GitHub pre-release, never as "Latest", so homebrew-core stays on the last final
 version. The tag still publishes wheels to PyPI as a pre-release (`8.12.0rc1`), which pip and uv
 skip unless asked: `uv tool install --prerelease=allow bkmr==8.12.0rc1`. `make upload` refuses
@@ -78,5 +119,5 @@ An RC trials the static-onnxruntime builds (PyPI wheel, `make all`), not Homebre
 `cargo build --release --no-default-features --features system-ort --manifest-path bkmr/Cargo.toml`.
 
 The targets refuse what does not fit the current version: `bump-*` and `rc-*` on a candidate,
-`bump-rc` and `release` on a final version. The tests are in `scripts/test/release/release.bats`
+`bump-rc` and `bump-final` on a final version. The tests are in `scripts/test/release/release.bats`
 (`make test-scripts`).

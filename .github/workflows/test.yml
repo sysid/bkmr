@@ -9,9 +9,10 @@ on:
 permissions:
   contents: read
 
-# macOS runners are scarce: a new push replaces the outdated run of the same branch or PR.
+# macOS runners are scarce: a new push to a PR replaces its outdated run. Every commit on main keeps
+# its own run: `make release` needs the result for the release PR's merge commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 jobs:

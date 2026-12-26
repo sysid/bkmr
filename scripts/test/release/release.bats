@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
-# Release targets of the root Makefile: bump-*, rc-*, bump-rc, release, create-release, upload.
+# Release targets of the root Makefile: bump-*, rc-*, bump-rc and bump-final open a release PR,
+# release tags its merge commit, upload publishes the tagged commit to crates.io.
 # Each test runs make in a throwaway repo built from the working-tree copies of the release files.
 # Its origin is a local bare repo, and gh and cargo are fakes first on PATH, so nothing is pushed,
 # released or published for real.
@@ -14,17 +15,31 @@ setup() {
 
     # The Makefile's app_root follows PROJ_DIR (set by direnv): it must not point at the real repo.
     unset PROJ_DIR
-    export GITHUB_TOKEN=dummy CARGO_REGISTRY_TOKEN=dummy
+    # SKIP_CHECK would leak into make from the caller's environment.
+    unset SKIP_CHECK
+    export GITHUB_TOKEN=exported GH_TOKEN=exported CARGO_REGISTRY_TOKEN=exported
     export FAKE_LOG="$BATS_TEST_TMPDIR/fake.log"
+    export FAKE_TOKENS="$BATS_TEST_TMPDIR/tokens.log"
+    export FAKE_MERGE_COMMIT="$BATS_TEST_TMPDIR/merge-commit" FAKE_TEST_RUN="$BATS_TEST_TMPDIR/test-run"
     : > "$FAKE_LOG"
+    : > "$FAKE_TOKENS"
+    : > "$FAKE_MERGE_COMMIT"
+    : > "$FAKE_TEST_RUN"
 
-    # Fakes for gh and cargo: record "<tool> <args>" and succeed.
+    # Fakes for gh and cargo: record "<tool> <args>" and any token they were handed, then succeed.
+    # The two gh queries of `make release` answer with what the test put into the files.
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     local tool
     for tool in gh cargo; do
         cat > "$BATS_TEST_TMPDIR/bin/$tool" <<'STUB'
 #!/usr/bin/env bash
-printf '%s %s\n' "$(basename "$0")" "$*" >> "$FAKE_LOG"
+tool=$(basename "$0")
+printf '%s %s\n' "$tool" "$*" >> "$FAKE_LOG"
+printf '%s' "${GITHUB_TOKEN-}${GH_TOKEN-}${CARGO_REGISTRY_TOKEN-}" >> "$FAKE_TOKENS"
+case "$tool $1 ${2-}" in
+    "gh pr view") cat "$FAKE_MERGE_COMMIT" ;;
+    "gh run list") cat "$FAKE_TEST_RUN" ;;
+esac
 STUB
         chmod +x "$BATS_TEST_TMPDIR/bin/$tool"
     done
@@ -87,6 +102,46 @@ expect_version_everywhere() {
 commits() { git -C "$REPO" rev-list --count HEAD; }
 origin_tags() { git -C "$ORIGIN" tag -l; }
 origin_head() { git -C "$ORIGIN" rev-parse main; }
+origin_version() { git -C "$ORIGIN" show "$1:VERSION"; }
+last_call() { tail -n 1 "$FAKE_LOG"; }
+
+# A second clone plays GitHub and other people: it merges PRs and pushes to main.
+github_clone() {
+    GITHUB="$BATS_TEST_TMPDIR/github"
+    [ -d "$GITHUB" ] || { git clone -q "$ORIGIN" "$GITHUB"; git_identity "$GITHUB"; }
+    git -C "$GITHUB" pull -q --ff-only
+}
+
+# merge_pr <branch>: merge it into main at origin; gh pr view then reports the merge commit.
+merge_pr() {
+    github_clone
+    git -C "$GITHUB" merge -q --no-ff -m "Merge $1" "origin/$1"
+    git -C "$GITHUB" push -q origin main
+    git -C "$GITHUB" rev-parse HEAD > "$FAKE_MERGE_COMMIT"
+}
+
+push_later_commit_to_main() {
+    github_clone
+    echo later > "$GITHUB/later.txt"
+    git -C "$GITHUB" add later.txt
+    git -C "$GITHUB" commit -q -m "later"
+    git -C "$GITHUB" push -q origin main
+}
+
+# test_run <state>: what GitHub reports for the Test run on the merge commit.
+test_run() { echo "$1 https://github.example/run/1" > "$FAKE_TEST_RUN"; }
+
+# A release PR for <version> is open: pushed as release/v<version>, main unchanged, nothing tagged.
+expect_release_pr() {
+    expect_version_everywhere "$1"
+    [ "$(origin_version "release/v$1")" = "$1" ]
+    [ "$(commits)" -eq 2 ]
+    [ "$(origin_head)" = "$(git -C "$REPO" rev-parse main)" ]
+    [ "$(git -C "$REPO" rev-list --count main)" -eq 1 ]
+    [ -z "$(origin_tags)" ]
+    [ -z "$(git -C "$REPO" tag -l)" ]
+    [ "$(cat "$FAKE_LOG")" = "gh pr create --base main --fill" ]
+}
 
 # ---------------------------------------------------------------------------------------------
 # Harness safety
@@ -102,178 +157,228 @@ origin_head() { git -C "$ORIGIN" rev-parse main; }
 }
 
 # ---------------------------------------------------------------------------------------------
-# bump-patch|minor|major on a final version: unchanged from before RCs (FR-002)
+# bump-*, rc-*, bump-rc, bump-final: open a release PR, never tag. The tag starts the PyPI upload.
 
-@test "bump-patch on 8.11.3 releases 8.11.4 as latest" {
+@test "bump-patch on 8.11.3 opens a release PR for 8.11.4" {
     start_repo 8.11.3
 
     run make -C "$REPO" bump-patch
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.11.4
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.11.4" ]
-    [ "$(origin_head)" = "$(git -C "$REPO" rev-parse HEAD)" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.11.4 --generate-notes --latest" ]
+    expect_release_pr 8.11.4
 }
 
-@test "bump-minor on 8.11.3 releases 8.12.0 as latest" {
+@test "bump-minor on 8.11.3 opens a release PR for 8.12.0" {
     start_repo 8.11.3
 
     run make -C "$REPO" bump-minor
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.12.0
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.12.0" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0 --generate-notes --latest" ]
+    expect_release_pr 8.12.0
 }
 
-@test "bump-major on 8.11.3 releases 9.0.0 as latest" {
+@test "bump-major on 8.11.3 opens a release PR for 9.0.0" {
     start_repo 8.11.3
 
     run make -C "$REPO" bump-major
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 9.0.0
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v9.0.0" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v9.0.0 --generate-notes --latest" ]
+    expect_release_pr 9.0.0
 }
 
-# ---------------------------------------------------------------------------------------------
-# create-release: pre-release exactly when VERSION contains "-" (FR-008)
-
-@test "create-release on 8.12.0-rc.1 creates a pre-release, never latest" {
-    start_repo 8.12.0-rc.1
-
-    run make -C "$REPO" create-release
-
-    [ "$status" -eq 0 ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0-rc.1 --generate-notes --prerelease" ]
-}
-
-@test "create-release on 8.12.0 creates the latest release, no pre-release" {
-    start_repo 8.12.0
-
-    run make -C "$REPO" create-release
-
-    [ "$status" -eq 0 ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0 --generate-notes --latest" ]
-}
-
-# ---------------------------------------------------------------------------------------------
-# Release candidates: enter with rc-*, iterate with bump-rc, leave with release (FR-003..FR-005)
-
-@test "rc-patch on 8.11.3 releases 8.11.4-rc.1 as pre-release" {
+@test "rc-patch on 8.11.3 opens a release PR for 8.11.4-rc.1" {
     start_repo 8.11.3
 
     run make -C "$REPO" rc-patch
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.11.4-rc.1
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.11.4-rc.1" ]
-    [ "$(origin_head)" = "$(git -C "$REPO" rev-parse HEAD)" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.11.4-rc.1 --generate-notes --prerelease" ]
+    expect_release_pr 8.11.4-rc.1
 }
 
-@test "rc-minor on 8.11.3 releases 8.12.0-rc.1 as pre-release" {
+@test "rc-minor on 8.11.3 opens a release PR for 8.12.0-rc.1" {
     start_repo 8.11.3
 
     run make -C "$REPO" rc-minor
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.12.0-rc.1
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.12.0-rc.1" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0-rc.1 --generate-notes --prerelease" ]
+    expect_release_pr 8.12.0-rc.1
 }
 
-@test "rc-major on 8.11.3 releases 9.0.0-rc.1 as pre-release" {
+@test "rc-major on 8.11.3 opens a release PR for 9.0.0-rc.1" {
     start_repo 8.11.3
 
     run make -C "$REPO" rc-major
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 9.0.0-rc.1
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v9.0.0-rc.1" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v9.0.0-rc.1 --generate-notes --prerelease" ]
+    expect_release_pr 9.0.0-rc.1
 }
 
-@test "bump-rc on 8.12.0-rc.1 releases 8.12.0-rc.2 as pre-release" {
+@test "bump-rc on 8.12.0-rc.1 opens a release PR for 8.12.0-rc.2" {
     start_repo 8.12.0-rc.1
 
     run make -C "$REPO" bump-rc
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.12.0-rc.2
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.12.0-rc.2" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0-rc.2 --generate-notes --prerelease" ]
+    expect_release_pr 8.12.0-rc.2
 }
 
-@test "release on 8.12.0-rc.2 releases 8.12.0 as latest" {
+@test "bump-final on 8.12.0-rc.2 opens a release PR for 8.12.0" {
     start_repo 8.12.0-rc.2
+
+    run make -C "$REPO" bump-final
+
+    [ "$status" -eq 0 ]
+    expect_release_pr 8.12.0
+}
+
+@test "bump-patch on an outdated feature branch counts from the version on origin's main" {
+    start_repo 8.11.3
+    git -C "$REPO" switch -q -c feature
+    github_clone
+    (cd "$GITHUB" && bump-my-version bump --commit --no-tag --new-version 8.12.0 && git push -q origin main)
+
+    run make -C "$REPO" bump-patch
+
+    [ "$status" -eq 0 ]
+    [ "$(origin_version release/v8.12.1)" = "8.12.1" ]
+}
+
+# ---------------------------------------------------------------------------------------------
+# release: tag the merge commit of the release PR, once Test is green on it.
+
+@test "release tags the PR's merge commit as latest, not a later commit on main" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    push_later_commit_to_main
+    test_run success
 
     run make -C "$REPO" release
 
     [ "$status" -eq 0 ]
-    expect_version_everywhere 8.12.0
-    [ "$(commits)" -eq 2 ]
-    [ "$(origin_tags)" = "v8.12.0" ]
-    [ "$(origin_head)" = "$(git -C "$REPO" rev-parse HEAD)" ]
-    [ "$(cat "$FAKE_LOG")" = "gh release create v8.12.0 --generate-notes --latest" ]
+    [ "$(last_call)" = "gh release create v8.11.4 --target $(cat "$FAKE_MERGE_COMMIT") --generate-notes --latest" ]
+    [ "$(cat "$FAKE_MERGE_COMMIT")" != "$(origin_head)" ]
 }
 
-@test "a full RC cycle: rc-minor, bump-rc, release" {
+@test "release publishes a release candidate as pre-release, never latest" {
     start_repo 8.11.3
-
     make -C "$REPO" rc-minor
-    make -C "$REPO" bump-rc
+    merge_pr release/v8.12.0-rc.1
+    test_run success
+
+    run make -C "$REPO" release
+
+    [ "$status" -eq 0 ]
+    [ "$(last_call)" = "gh release create v8.12.0-rc.1 --target $(cat "$FAKE_MERGE_COMMIT") --generate-notes --prerelease" ]
+}
+
+@test "release asks for the Test run of the merge commit on main, not for the PR's run" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    test_run success
+
     make -C "$REPO" release
 
-    expect_version_everywhere 8.12.0
-    [ "$(commits)" -eq 4 ]
-    [ "$(origin_tags | sort)" = "$(printf '%s\n' v8.12.0 v8.12.0-rc.1 v8.12.0-rc.2 | sort)" ]
-    [ "$(sed -n 3p "$FAKE_LOG")" = "gh release create v8.12.0 --generate-notes --latest" ]
+    grep -q -- "gh run list --workflow test.yml --commit $(cat "$FAKE_MERGE_COMMIT") --event push" "$FAKE_LOG"
+}
+
+@test "release before the PR is merged refuses, also with SKIP_CHECK=1" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    local args
+    for args in "" SKIP_CHECK=1; do
+        # shellcheck disable=SC2086  # empty means no argument
+        run --separate-stderr make -C "$REPO" release $args
+
+        [ "$status" -ne 0 ]
+        [[ "$stderr" == *"is not merged"* ]]
+    done
+    run ! grep -q "gh release create" "$FAKE_LOG"
+}
+
+@test "release refuses while Test is not green, shows the run and names the override" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    local state
+    for state in pending failure cancelled; do
+        test_run "$state"
+
+        run --separate-stderr make -C "$REPO" release
+
+        [ "$status" -ne 0 ]
+        [[ "$stderr" == *"not green: $state https://github.example/run/1"* ]]
+        [[ "$stderr" == *"make release SKIP_CHECK=1"* ]]
+    done
+    run ! grep -q "gh release create" "$FAKE_LOG"
+}
+
+@test "release refuses when there is no Test run at all" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+
+    run --separate-stderr make -C "$REPO" release
+
+    [ "$status" -ne 0 ]
+    [[ "$stderr" == *"no run found"* ]]
+    run ! grep -q "gh release create" "$FAKE_LOG"
+}
+
+# GitHub is often out of macOS runners: Test is then red although the code is fine.
+@test "release SKIP_CHECK=1 releases although Test is red or pending, and says so" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    local state
+    for state in failure pending; do
+        test_run "$state"
+
+        run --separate-stderr make -C "$REPO" release SKIP_CHECK=1
+
+        [ "$status" -eq 0 ]
+        [[ "$stderr" == *"not green: $state"* ]]
+        [[ "$stderr" == *"releasing v8.11.4 anyway"* ]]
+        [ "$(last_call)" = "gh release create v8.11.4 --target $(cat "$FAKE_MERGE_COMMIT") --generate-notes --latest" ]
+    done
+}
+
+@test "release SKIP_CHECK=0 is not an override" {
+    start_repo 8.11.3
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    test_run failure
+
+    run make -C "$REPO" release SKIP_CHECK=0
+
+    [ "$status" -ne 0 ]
+    run ! grep -q "gh release create" "$FAKE_LOG"
 }
 
 # ---------------------------------------------------------------------------------------------
-# Guards: a target that does not fit VERSION refuses before anything changes (FR-006, FR-007).
+# Guards: a target that does not fit VERSION refuses before anything changes.
 # make exits 2 when a prerequisite fails; the guard's message is on stderr.
 
-# Nothing changed: still the start commit at <version>, no tag, no release.
+# Nothing changed: still the start commit at <version>, no branch, no tag, no call to gh or cargo.
 expect_untouched() {
     expect_version_everywhere "$1"
     [ "$(commits)" -eq 1 ]
+    [ "$(git -C "$REPO" branch --format='%(refname:short)')" = main ]
     [ -z "$(origin_tags)" ]
     [ -z "$(git -C "$REPO" tag -l)" ]
     [ -z "$(cat "$FAKE_LOG")" ]
 }
 
-@test "bump-patch on a release candidate refuses and points to bump-rc and release" {
+@test "bump-* and rc-* on a release candidate refuse and point to bump-rc and bump-final" {
     start_repo 8.12.0-rc.1
-
-    run --separate-stderr make -C "$REPO" bump-patch
-
-    [ "$status" -ne 0 ]
-    [[ "$stderr" == *"make bump-rc"* ]]
-    [[ "$stderr" == *"make release"* ]]
-    expect_untouched 8.12.0-rc.1
-}
-
-@test "bump-minor, bump-major and rc-patch|minor|major also refuse on a release candidate" {
     local target
-    for target in bump-minor bump-major rc-patch rc-minor rc-major; do
-        rm -rf "$REPO" "$ORIGIN" "$BATS_TEST_TMPDIR/seed"
-        start_repo 8.12.0-rc.1
-
+    for target in bump-patch bump-minor bump-major rc-patch rc-minor rc-major; do
         run --separate-stderr make -C "$REPO" "$target"
 
         [ "$status" -ne 0 ] || { echo "$target did not refuse" >&2; return 1; }
         [[ "$stderr" == *"make bump-rc"* ]]
+        [[ "$stderr" == *"make bump-final"* ]]
         expect_untouched 8.12.0-rc.1
     done
 }
@@ -288,42 +393,45 @@ expect_untouched() {
     expect_untouched 8.11.3
 }
 
-@test "release on a final version refuses and points to bump-patch|minor|major" {
+@test "bump-final on a final version refuses and points to bump-patch|minor|major" {
     start_repo 8.11.3
 
-    run --separate-stderr make -C "$REPO" release
+    run --separate-stderr make -C "$REPO" bump-final
 
     [ "$status" -ne 0 ]
     [[ "$stderr" == *"make bump-patch|bump-minor|bump-major"* ]]
     expect_untouched 8.11.3
 }
 
-# ---------------------------------------------------------------------------------------------
+@test "bump-patch with uncommitted changes refuses before it leaves the branch" {
+    start_repo 8.11.3
+    git -C "$REPO" switch -q -c feature
+    echo "# changed" >> "$REPO/bkmr/Cargo.toml"
+
+    run --separate-stderr make -C "$REPO" bump-patch
+
+    [ "$status" -ne 0 ]
+    [[ "$stderr" == *"commit or stash"* ]]
+    [ "$(git -C "$REPO" branch --show-current)" = feature ]
+    [ -z "$(cat "$FAKE_LOG")" ]
+}
+
 # A failed step stops the recipe. GNU make >= 3.82 honours .ONESHELL and runs the whole recipe as
 # one bash script: only .SHELLFLAGS' -e stops it after a failed line. make 3.81 (macOS) ignores
 # .ONESHELL and stops anyway, so this test is red only under GNU make >= 3.82 without -e.
+@test "bump-patch whose release branch already exists opens no PR" {
+    start_repo 8.11.3
+    git -C "$REPO" branch release/v8.11.4
 
-@test "bump-rc refused by bump-my-version on a dirty tree pushes and releases nothing" {
-    start_repo 8.12.0-rc.1
-    # An unpushed commit, so a push that should not happen is visible at origin.
-    echo one > "$REPO/notes.txt"
-    git -C "$REPO" add notes.txt
-    git -C "$REPO" commit -q -m "unpushed"
-    echo two > "$REPO/notes.txt"
-    local origin_before
-    origin_before=$(origin_head)
-
-    run make -C "$REPO" bump-rc
+    run make -C "$REPO" bump-patch
 
     [ "$status" -ne 0 ]
-    expect_version_everywhere 8.12.0-rc.1
-    [ "$(origin_head)" = "$origin_before" ]
-    [ -z "$(origin_tags)" ]
+    expect_version_everywhere 8.11.3
     [ -z "$(cat "$FAKE_LOG")" ]
 }
 
 # ---------------------------------------------------------------------------------------------
-# upload: release candidates never reach crates.io (FR-010)
+# upload: only the tagged commit of a final version reaches crates.io.
 
 @test "upload on a release candidate refuses before cargo publish runs" {
     start_repo 8.12.0-rc.1
@@ -332,14 +440,66 @@ expect_untouched() {
 
     [ "$status" -ne 0 ]
     [[ "$stderr" == *"not published to crates.io"* ]]
+    [[ "$stderr" == *"make bump-final"* ]]
     [ -z "$(cat "$FAKE_LOG")" ]
 }
 
-@test "upload on a final version runs cargo publish" {
+@test "upload on the tagged commit fetches the tag and runs cargo publish" {
     start_repo 8.12.0
+    git -C "$ORIGIN" tag v8.12.0 main
 
     run make -C "$REPO" upload
 
     [ "$status" -eq 0 ]
-    [ "$(cat "$FAKE_LOG")" = "cargo publish" ]
+    [ "$(cat "$FAKE_LOG")" = "cargo publish --locked" ]
+}
+
+@test "upload refuses when main is ahead of the tag" {
+    start_repo 8.12.0
+    git -C "$ORIGIN" tag v8.12.0 main
+    push_later_commit_to_main
+    git -C "$REPO" pull -q --ff-only
+
+    run --separate-stderr make -C "$REPO" upload
+
+    [ "$status" -ne 0 ]
+    [[ "$stderr" == *"git switch --detach v8.12.0"* ]]
+    [ -z "$(cat "$FAKE_LOG")" ]
+}
+
+@test "upload refuses when the version is not tagged yet" {
+    start_repo 8.12.0
+
+    run make -C "$REPO" upload
+
+    [ "$status" -ne 0 ]
+    [ -z "$(cat "$FAKE_LOG")" ]
+}
+
+# ---------------------------------------------------------------------------------------------
+# Tokens come from the keychain: gh would prefer an exported one.
+
+@test "exported tokens reach neither gh nor cargo" {
+    start_repo 8.11.3
+
+    make -C "$REPO" bump-patch
+    merge_pr release/v8.11.4
+    test_run success
+    make -C "$REPO" release
+    git -C "$ORIGIN" tag v8.11.4 main
+    make -C "$REPO" upload
+
+    [ "$(last_call)" = "cargo publish --locked" ]
+    [ -z "$(cat "$FAKE_TOKENS")" ]
+}
+
+@test "releasing works without any exported token" {
+    unset GITHUB_TOKEN GH_TOKEN CARGO_REGISTRY_TOKEN
+    start_repo 8.12.0
+    git -C "$ORIGIN" tag v8.12.0 main
+
+    make -C "$REPO" upload
+    make -C "$REPO" bump-patch
+
+    [ "$(last_call)" = "gh pr create --base main --fill" ]
 }
