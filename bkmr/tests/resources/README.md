@@ -10,7 +10,7 @@ This directory contains reference databases used for testing and development of 
 - **Features**: No embeddings, no file columns
 - **Purpose**: Test migration path from old schema to current version
 - **Used by**: `make run-migrate-db` target
-- **Size**: ~53KB
+- **Size**: ~37KB
 
 ### `schema_v2_with_embeddings.db` 
 - **Migration Level**: Two migrations (up to 20231217200409)
@@ -26,7 +26,7 @@ This directory contains reference databases used for testing and development of 
 - **Features**: Schema supports embeddings but all embedding fields are NULL
 - **Purpose**: Test functionality that should work without semantic search
 - **Used by**: Tests that avoid embedding-dependent features
-- **Size**: ~127KB
+- **Size**: ~37KB
 
 ## Schema Evolution
 

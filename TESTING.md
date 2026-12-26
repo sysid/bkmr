@@ -264,7 +264,7 @@ bkmr create-db "$BKMR_DB_URL"
 cp docs/bkmr-logo.png "$T/a.png"                                  # 20 KB PNG
 sips -s format jpeg docs/bkmr-logo.png --out "$T/b.jpg" >/dev/null  # 15 KB JPEG, a second image
 sips -Z 64 docs/bkmr-logo.png --out "$T/c.png" >/dev/null           # 3 KB PNG, a third image
-cp docs/bkmr4-bookmarks.png "$T/big.png"                          # 69 KB: over the default limit
+cp docs/bkmr-info.jpg "$T/big.jpg"                                # 116 KB JPEG: over the default limit
 printf '<svg xmlns="http://www.w3.org/2000/svg"/>' > "$T/x.svg"
 Z=$(printf '%064d' 0)                                             # a sha that is never stored
 nid() { bkmr search --np --json "" | jq -r --arg t "$1" '.[] | select(.title==$t) | .id'; }
@@ -278,8 +278,8 @@ nid() { bkmr search --np --json "" | jq -r --arg t "$1" '.[] | select(.title==$t
 | IMG-02 put stdin, again | `bkmr blob put - < "$T/a.png"; sqlite3 "$BKMR_DB_URL" 'select count(*) from blobs'` | the same reference as IMG-01; count `1` |
 | IMG-03 get | `bkmr blob get "$a" \| cmp - "$T/a.png" && bkmr blob get "${a#bkmr-blob:}" \| cmp - "$T/a.png" && echo same` | `same`: bytes unchanged, by reference and by bare sha |
 | IMG-04 SVG refused | `bkmr blob put "$T/x.svg"; echo "exit=$?"` | stderr names PNG, JPEG, GIF or WebP; stdout empty; `exit=1`; blob count still `1` |
-| IMG-05 over limit | `bkmr blob put "$T/big.png"; echo "exit=$?"` | stderr names 68910 bytes and the limit 65536; `exit=1` |
-| IMG-06 raised limit | `printf '[blobs]\nmax_size = 131072\n' > "$T/big.toml"; bkmr --config "$T/big.toml" blob put "$T/big.png"` | a reference; `--config` replaces your config.toml, `BKMR_DB_URL` still applies |
+| IMG-05 over limit | `bkmr blob put "$T/big.jpg"; echo "exit=$?"` | stderr names 116465 bytes and the limit 65536; `exit=1` |
+| IMG-06 raised limit | `printf '[blobs]\nmax_size = 131072\n' > "$T/big.toml"; bkmr --config "$T/big.toml" blob put "$T/big.jpg"` | a reference; `--config` replaces your config.toml, `BKMR_DB_URL` still applies |
 | IMG-07 mistyped key | `printf '[blobs]\nmax_sise = 1\n' > "$T/bad.toml"; bkmr --config "$T/bad.toml" blob get "$a"; echo "exit=$?"` | error names `max_sise`; `exit=64` |
 | IMG-08 unknown sha | `bkmr blob get "$Z"; echo "exit=$?"` | stderr names the sha; stdout empty; `exit=1` |
 | IMG-09 not a sha | `bkmr blob get ABC; echo "exit=$?"` | stderr names `'ABC'`; `exit=1` |

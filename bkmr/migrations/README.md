@@ -2,10 +2,10 @@
 
 diesel migration generate add_embedding_and_content_hash_to_bookmarks
 
-/Users/Q187392/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db print-schema
+$HOME/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db print-schema
 Out: Diesel only supports tables with primary keys. Table bookmarks_fts has no primary key
 
-/Users/Q187392/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db print-schema --except-tables bookmarks_fts
+$HOME/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db print-schema --except-tables bookmarks_fts
 // @generated automatically by Diesel CLI.
 
 diesel::table! {
@@ -23,6 +23,6 @@ diesel::table! {
 }
 
 
-/Users/Q187392/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db migration run
-/Users/Q187392/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db migration revert
+$HOME/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db migration run
+$HOME/.cargo/bin/diesel --database-url sqlite://../db/bkmr.db migration revert
 
