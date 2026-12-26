@@ -200,11 +200,15 @@ bump-rc: final_hint = start a release candidate with 'make rc-patch|rc-minor|rc-
 bump-final: final_hint = no candidate to finish; use 'make bump-patch|bump-minor|bump-major'.
 
 # Never push a tag here: a v* tag starts the PyPI upload, before the PR is merged.
+# The PR description is the release notes GitHub would generate now, to show what is about to ship.
+# The bump commit itself has no body, and the diff shows only the version.
 bump-major bump-minor bump-patch rc-major rc-minor rc-patch bump-rc bump-final:
 	git switch -c "release/v$(NEW)"
 	bump-my-version bump --commit --no-tag --new-version "$(NEW)"
 	git push -u origin HEAD
-	gh pr create --base main --fill
+	notes="$$(gh api "repos/{owner}/{repo}/releases/generate-notes" \
+		-f tag_name="v$(NEW)" -f target_commitish=main --jq .body)" && \
+	gh pr create --base main --fill --body "$$notes"
 
 .PHONY: update-main
 update-main:

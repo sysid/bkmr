@@ -57,7 +57,8 @@ make upload       # crates.io
 ```
 
 - `make bump-*` updates `VERSION`, `pyproject.toml`, `bkmr/Cargo.toml` and `bkmr/Cargo.lock` in one
-  commit on top of the current `main`. It creates no tag.
+  commit on top of the current `main`. It creates no tag. The PR description lists the changes that
+  the release will contain.
 - `make release` is visible to everyone and cannot be taken back: the tag publishes the wheels to
   PyPI, and Homebrew picks up the GitHub release. It therefore refuses unless Test is green on the
   merge commit. **Never push a `v*` tag by hand.**

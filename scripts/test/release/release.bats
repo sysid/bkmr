@@ -28,6 +28,7 @@ setup() {
 
     # Fakes for gh and cargo: record "<tool> <args>" and any token they were handed, then succeed.
     # The two gh queries of `make release` answer with what the test put into the files.
+    # gh api stands for GitHub's generated release notes, which become the PR description.
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     local tool
     for tool in gh cargo; do
@@ -39,6 +40,7 @@ printf '%s' "${GITHUB_TOKEN-}${GH_TOKEN-}${CARGO_REGISTRY_TOKEN-}" >> "$FAKE_TOK
 case "$tool $1 ${2-}" in
     "gh pr view") cat "$FAKE_MERGE_COMMIT" ;;
     "gh run list") cat "$FAKE_TEST_RUN" ;;
+    "gh api "*) printf '## Changes\n* `blob list` costs $5 by "sysid"\n' ;;
 esac
 STUB
         chmod +x "$BATS_TEST_TMPDIR/bin/$tool"
@@ -140,7 +142,17 @@ expect_release_pr() {
     [ "$(git -C "$REPO" rev-list --count main)" -eq 1 ]
     [ -z "$(origin_tags)" ]
     [ -z "$(git -C "$REPO" tag -l)" ]
-    [ "$(cat "$FAKE_LOG")" = "gh pr create --base main --fill" ]
+    [ "$(cat "$FAKE_LOG")" = "$(release_pr_calls "$1")" ]
+}
+
+# The gh calls that open the release PR for <version>. The notes hold quotes, backticks and $ to
+# show that they reach the description unchanged.
+release_pr_calls() {
+    cat <<CALLS
+gh api repos/{owner}/{repo}/releases/generate-notes -f tag_name=v$1 -f target_commitish=main --jq .body
+gh pr create --base main --fill --body ## Changes
+* \`blob list\` costs \$5 by "sysid"
+CALLS
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -501,5 +513,5 @@ expect_untouched() {
     make -C "$REPO" upload
     make -C "$REPO" bump-patch
 
-    [ "$(last_call)" = "gh pr create --base main --fill" ]
+    [ "$(tail -n 3 "$FAKE_LOG")" = "$(release_pr_calls 8.12.1)" ]
 }
