@@ -119,10 +119,11 @@ generate-ci:  ## generate-ci
 	maturin generate-ci github --platform macos --platform linux -m bkmr/Cargo.toml
 
 .PHONY: upload
+# Fallback: the release tag publishes the crate through release_wheels.yml.
 # A crates.io version is permanent (yank only), so release candidates stay off it, and only the
 # tagged commit is published: main may be ahead of it.
 upload: rc_hint = release candidates are not published to crates.io; upload the final version after 'make bump-final'.
-upload: require-final  ## Publish to crates.io
+upload: require-final  ## Publish to crates.io by hand, if the release workflow could not
 	git fetch --tags origin
 	@test "$$(git rev-parse HEAD)" = "$$(git rev-parse "v$(VERSION)^{commit}")" || { \
 		echo "HEAD is not v$(VERSION): git switch --detach v$(VERSION)" >&2; exit 1; }
@@ -199,7 +200,7 @@ bump-rc bump-final: update-main require-rc
 bump-rc: final_hint = start a release candidate with 'make rc-patch|rc-minor|rc-major'.
 bump-final: final_hint = no candidate to finish; use 'make bump-patch|bump-minor|bump-major'.
 
-# Never push a tag here: a v* tag starts the PyPI upload, before the PR is merged.
+# Never push a tag here: a v* tag starts the PyPI and crates.io uploads, before the PR is merged.
 # The PR description is the release notes GitHub would generate now, to show what is about to ship.
 # The bump commit itself has no body, and the diff shows only the version.
 bump-major bump-minor bump-patch rc-major rc-minor rc-patch bump-rc bump-final:
@@ -218,8 +219,8 @@ update-main:
 
 # Tag the merge commit of the release PR, not HEAD: another PR may have been merged after the
 # bump, and its changes belong in the next release.
-# Tag only after a green Test run: the tag starts the PyPI upload and the GitHub release moves
-# Homebrew. Neither can be taken back.
+# Tag only after a green Test run: the tag starts the PyPI and crates.io uploads and the GitHub
+# release moves Homebrew. None of it can be taken back.
 # SKIP_CHECK=1 is for a red or waiting run that says nothing about the code, e.g. GitHub had no
 # macOS runner. The merged PR stays mandatory.
 .PHONY: release
