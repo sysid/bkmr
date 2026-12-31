@@ -53,17 +53,16 @@ merge in between:
 make bump-patch   # or bump-minor, bump-major: opens the PR release/vX.Y.Z
   (merge the PR, wait for Test on main)
 make release      # tags the merge commit and creates the GitHub release
-make upload       # crates.io
 ```
 
 - `make bump-*` updates `VERSION`, `pyproject.toml`, `bkmr/Cargo.toml` and `bkmr/Cargo.lock` in one
   commit on top of the current `main`. It creates no tag. The PR description lists the changes that
   the release will contain.
 - `make release` is visible to everyone and cannot be taken back: the tag publishes the wheels to
-  PyPI, and Homebrew picks up the GitHub release. It therefore refuses unless Test is green on the
-  merge commit. **Never push a `v*` tag by hand.**
-- `make upload` publishes only the tagged commit. If `main` is already ahead, it says how to get
-  there.
+  PyPI and then the crate to crates.io, and Homebrew picks up the GitHub release. It therefore
+  refuses unless Test is green on the merge commit. **Never push a `v*` tag by hand.**
+- `make upload` publishes the crate by hand, for when the workflow's `Publish crate` job cannot. It
+  publishes only the tagged commit. If `main` is already ahead, it says how to get there.
 
 ### When Test is not green
 
@@ -82,12 +81,15 @@ runner too; if its workflow fails for the same reason, re-run its failed jobs la
 
 ### Setup
 
-You need `bump-my-version`, `gh` and, for crates.io, Cargo's keychain login. No token has to be
+You need `bump-my-version`, `gh` and, for `make upload`, Cargo's keychain login. No token has to be
 exported; the Makefile ignores `GITHUB_TOKEN`, `GH_TOKEN` and `CARGO_REGISTRY_TOKEN`.
 
 - GitHub: `gh auth login` stores its token in the system keychain.
-- crates.io: add this to `~/.cargo/config.toml`, then run `cargo login` and paste the token at the
-  prompt. On Linux, use `cargo:libsecret`.
+- crates.io, once per crate: in the crate's settings, add a GitHub trusted publisher with owner
+  `sysid`, repository `bkmr`, workflow `release_wheels.yml` and no environment. The `Publish crate`
+  job then needs no stored token.
+- `make upload` only: add this to `~/.cargo/config.toml`, then run `cargo login` and paste the
+  token at the prompt. On Linux, use `cargo:libsecret`.
 
   ```toml
   [registry]
@@ -112,8 +114,8 @@ make bump-final   8.12.0-rc.2 → 8.12.0        the final version
 Each step is a release PR followed by `make release`, as above. A version containing `-` is
 released as a GitHub pre-release, never as "Latest", so homebrew-core stays on the last final
 version. The tag still publishes wheels to PyPI as a pre-release (`8.12.0rc1`), which pip and uv
-skip unless asked: `uv tool install --prerelease=allow bkmr==8.12.0rc1`. `make upload` refuses
-candidates, so they never reach crates.io.
+skip unless asked: `uv tool install --prerelease=allow bkmr==8.12.0rc1`. The workflow skips
+the crate for candidates and `make upload` refuses them, so they never reach crates.io.
 
 An RC trials the static-onnxruntime builds (PyPI wheel, `make all`), not Homebrew's build with
 `system-ort`. Check that one locally with
