@@ -1,0 +1,55 @@
+# Docs: https://docs.github.com/en/code-security/dependabot
+
+version: 2
+
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/bkmr"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-type: "all"
+    # One pull request for all updates: the build then tests them together.
+    groups:
+      rust:
+        patterns: ["*"]
+      rust-security:
+        applies-to: "security-updates"
+        patterns: ["*"]
+    commit-message:
+      prefix: ":arrow_up:"
+    open-pull-requests-limit: 5
+
+  # "uv", not "pip": the updates have to reach uv.lock.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    allow:
+      - dependency-type: "all"
+    # One pull request for all updates: the build then tests them together.
+    groups:
+      python:
+        patterns: ["*"]
+      python-security:
+        applies-to: "security-updates"
+        patterns: ["*"]
+    commit-message:
+      prefix: ":arrow_up:"
+    open-pull-requests-limit: 5
+
+  # Also moves the commit SHAs the workflows are pinned to.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # One pull request for all updates: the build then tests them together.
+    groups:
+      actions:
+        patterns: ["*"]
+      actions-security:
+        applies-to: "security-updates"
+        patterns: ["*"]
+    commit-message:
+      prefix: ":arrow_up:"
+    open-pull-requests-limit: 5
