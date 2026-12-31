@@ -72,7 +72,7 @@ mod tests {
         // let _ = init_test_env();
         // let _guard = EnvGuard::new();
 
-        let url = "http://example.com";
+        let url = "https://example.com";
         // let url = "https://www.rust-lang.org/";
         let (title, description, keywords) = load_url_details(url)?;
 
